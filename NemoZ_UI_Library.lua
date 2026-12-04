@@ -23,10 +23,12 @@ local CONFIG_FILE = "NemoZ_Config.json"
 local WHITE = Color3.new(1, 1, 1)
 local BLACK = Color3.new(0, 0, 0)
 local MUTED = Color3.fromRGB(170, 180, 190)
-local COMPONENT_EXTRAS = {4, 8}
-local COMPONENT_TRANSPARENCY = {0.62, 0.85}
-local MAIN_EXTRAS = {8, 16, 24, 32}
-local MAIN_TRANSPARENCY = {0.55, 0.72, 0.85, 0.94}
+local COMPONENT_EXTRAS = {8, 16}
+local COMPONENT_TRANSPARENCY = {0.45, 0.7}
+local MAIN_EXTRAS = {16, 32, 48, 64}
+local MAIN_TRANSPARENCY = {0.4, 0.6, 0.78, 0.9}
+local GLOW_IMAGE = "rbxassetid://5028857084"
+local GLOW_SLICE = Rect.new(24, 24, 276, 276)
 
 local HUE_SEQUENCE = ColorSequence.new({
     ColorSequenceKeypoint.new(0, Color3.fromHSV(0, 1, 1)),
@@ -38,15 +40,13 @@ local HUE_SEQUENCE = ColorSequence.new({
     ColorSequenceKeypoint.new(1, Color3.fromHSV(0, 1, 1))
 })
 
-local WHITE_FADE = NumberSequence.new({
-    NumberSequenceKeypoint.new(0, 0.1),
-    NumberSequenceKeypoint.new(0.5, 1),
+local SV_WHITE = NumberSequence.new({
+    NumberSequenceKeypoint.new(0, 0),
     NumberSequenceKeypoint.new(1, 1)
 })
 
-local BLACK_FADE = NumberSequence.new({
+local SV_BLACK = NumberSequence.new({
     NumberSequenceKeypoint.new(0, 1),
-    NumberSequenceKeypoint.new(0.5, 1),
     NumberSequenceKeypoint.new(1, 0)
 })
 
@@ -68,12 +68,29 @@ local function new(className, parent, props)
     return obj
 end
 
+local ActiveTweens = setmetatable({}, {__mode = "k"})
+
 local function tween(obj, duration, props, style, direction)
+    local names = {}
+    for name in pairs(props) do
+        table.insert(names, name)
+    end
+    table.sort(names)
+    local key = table.concat(names, "|")
+    local running = ActiveTweens[obj]
+    if not running then
+        running = {}
+        ActiveTweens[obj] = running
+    end
+    if running[key] then
+        running[key]:Cancel()
+    end
     local tw = TweenService:Create(
         obj,
         TweenInfo.new(duration, style or Enum.EasingStyle.Quad, direction or Enum.EasingDirection.Out),
         props
     )
+    running[key] = tw
     tw:Play()
     return tw
 end
@@ -101,6 +118,47 @@ end
 local function toHex(color)
     local rgb = toRGB(color)
     return string.format("#%02X%02X%02X", rgb[1], rgb[2], rgb[3])
+end
+
+local function parseColor(text)
+    local raw = tostring(text or "")
+    local clean = raw:gsub("^%s+", ""):gsub("%s+$", "")
+    local r, g, b = string.match(clean, "^(%d+)[,%s]+(%d+)[,%s]+(%d+)$")
+    if r then
+        return Color3.fromRGB(math.clamp(tonumber(r), 0, 255), math.clamp(tonumber(g), 0, 255), math.clamp(tonumber(b), 0, 255))
+    end
+    local hex = clean:gsub("^#", ""):gsub("^0[xX]", "")
+    if string.match(hex, "^%x+$") then
+        if #hex == 3 then
+            local r3 = tonumber(string.sub(hex, 1, 1) .. string.sub(hex, 1, 1), 16)
+            local g3 = tonumber(string.sub(hex, 2, 2) .. string.sub(hex, 2, 2), 16)
+            local b3 = tonumber(string.sub(hex, 3, 3) .. string.sub(hex, 3, 3), 16)
+            return Color3.fromRGB(r3, g3, b3)
+        elseif #hex == 6 then
+            return Color3.fromRGB(
+                tonumber(string.sub(hex, 1, 2), 16),
+                tonumber(string.sub(hex, 3, 4), 16),
+                tonumber(string.sub(hex, 5, 6), 16)
+            )
+        end
+    end
+    if string.match(clean, "^%d+$") then
+        local value = tonumber(clean)
+        if value and value <= 16777215 then
+            return Color3.fromRGB(math.floor(value / 65536) % 256, math.floor(value / 256) % 256, value % 256)
+        end
+    end
+    return nil
+end
+
+local function buildAuraColors(primary)
+    local keypoints = {}
+    local count = 8
+    for i = 0, count do
+        local t = i / count
+        table.insert(keypoints, ColorSequenceKeypoint.new(t, mix(primary, 0.35 * math.cos(t * math.pi))))
+    end
+    return ColorSequence.new(keypoints)
 end
 
 local function isPointer(input)
@@ -202,31 +260,58 @@ function NemoZLibrary:CreateWindow(config)
 
     loadConfig()
 
-    local function addAura(parent, radius, extras, transparencies)
-        local gradients = {}
+    local AuraRegistry = {}
+    local auraRandom = Random.new()
+
+    local function addAura(parent, extras, transparencies, options)
+        options = options or {}
+        local controller = {Entries = {}}
         for index = #extras, 1, -1 do
             local extra = extras[index]
-            local layer = new("Frame", parent, {
-                Name = "Aura" .. index,
+            local layer = new("ImageLabel", parent, {
+                Name = "AuraLayer_" .. index,
+                AnchorPoint = Vector2.new(0.5, 0.5),
                 Size = UDim2.new(1, extra * 2, 1, extra * 2),
-                Position = UDim2.new(0, -extra, 0, -extra),
-                BackgroundColor3 = WHITE,
-                BackgroundTransparency = transparencies[index],
+                Position = UDim2.new(0.5, 0, 0.5, 0),
+                BackgroundTransparency = 1,
                 BorderSizePixel = 0,
+                Image = GLOW_IMAGE,
+                ImageColor3 = WHITE,
+                ImageTransparency = transparencies[index],
+                ScaleType = Enum.ScaleType.Slice,
+                SliceCenter = GLOW_SLICE,
                 Active = false
             })
-            round(layer, radius + extra)
+            local scale = new("UIScale", layer, {Scale = 1})
             local gradient = new("UIGradient", layer, {Rotation = 45 + index * 20})
             onTheme(function()
-                gradient.Color = ColorSequence.new({
-                    ColorSequenceKeypoint.new(0, mix(Theme.Primary, 0.35)),
-                    ColorSequenceKeypoint.new(0.5, Theme.Primary),
-                    ColorSequenceKeypoint.new(1, mix(Theme.Primary, -0.35))
-                })
+                gradient.Color = buildAuraColors(Theme.Primary)
             end)
-            table.insert(gradients, gradient)
+            local entry = {
+                Image = layer,
+                Scale = scale,
+                Gradient = gradient,
+                Base = transparencies[index],
+                Seed = auraRandom:NextNumber(1, 500),
+                Speed = (options.rotate and 0.35 or 0.55) + index * 0.12,
+                Amplitude = options.amplitude or 2,
+                Rotate = options.rotate or false,
+                Fast = options.fast or false,
+                Group = options.group or parent,
+                Phase = auraRandom:NextInteger(0, 1),
+                Index = index,
+                Boost = 0,
+                BoostTarget = 0
+            }
+            table.insert(AuraRegistry, entry)
+            table.insert(controller.Entries, entry)
         end
-        return gradients
+        function controller:SetBoost(value)
+            for _, entry in ipairs(self.Entries) do
+                entry.BoostTarget = value
+            end
+        end
+        return controller
     end
 
     local function addStroke(parent, thickness, amount)
@@ -263,101 +348,212 @@ function NemoZLibrary:CreateWindow(config)
         return section
     end
 
-    local function createGradientPicker(parent, position, size, initialColor, onChange, scroller)
-        local area = new("Frame", parent, {
+    local function attachPressFx(button, aura, hoverScale, pressScale)
+        local scale = new("UIScale", button, {Scale = 1})
+        local hovering = false
+        local pressing = false
+        local function apply()
+            local target = 1
+            if pressing then
+                target = pressScale or 0.96
+            elseif hovering then
+                target = hoverScale or 1.02
+            end
+            tween(
+                scale,
+                pressing and 0.1 or 0.16,
+                {Scale = target},
+                pressing and Enum.EasingStyle.Quad or Enum.EasingStyle.Back
+            )
+            if aura then
+                aura:SetBoost(pressing and 1.6 or (hovering and 1 or 0))
+            end
+        end
+        button.MouseEnter:Connect(function()
+            hovering = true
+            apply()
+        end)
+        button.MouseLeave:Connect(function()
+            hovering = false
+            pressing = false
+            apply()
+        end)
+        button.InputBegan:Connect(function(input)
+            if isPointer(input) then
+                pressing = true
+                apply()
+            end
+        end)
+        button.InputEnded:Connect(function(input)
+            if isPointer(input) then
+                pressing = false
+                apply()
+            end
+        end)
+    end
+
+    local function createColorPickerCore(parent, position, size, initialColor, onChange, scroller)
+        local container = new("Frame", parent, {
             Position = position,
             Size = size,
-            BackgroundColor3 = WHITE,
+            BackgroundTransparency = 1,
+            BorderSizePixel = 0
+        })
+
+        local h, s, v = initialColor:ToHSV()
+
+        local svArea = new("Frame", container, {
+            Size = UDim2.new(1, 0, 1, -34),
+            BackgroundColor3 = Color3.fromHSV(h, 1, 1),
             BorderSizePixel = 0,
             Active = true
         })
-        round(area, 10)
-        new("UIGradient", area, {Color = HUE_SEQUENCE})
+        round(svArea, 10)
 
-        local whiteOverlay = new("Frame", area, {
+        local whiteOverlay = new("Frame", svArea, {
             Size = UDim2.new(1, 0, 1, 0),
             BackgroundColor3 = WHITE,
             BorderSizePixel = 0,
             Active = false
         })
         round(whiteOverlay, 10)
-        new("UIGradient", whiteOverlay, {Rotation = 90, Transparency = WHITE_FADE})
+        new("UIGradient", whiteOverlay, {Transparency = SV_WHITE})
 
-        local blackOverlay = new("Frame", area, {
+        local blackOverlay = new("Frame", svArea, {
             Size = UDim2.new(1, 0, 1, 0),
             BackgroundColor3 = BLACK,
             BorderSizePixel = 0,
             Active = false
         })
         round(blackOverlay, 10)
-        new("UIGradient", blackOverlay, {Rotation = 90, Transparency = BLACK_FADE})
+        new("UIGradient", blackOverlay, {Rotation = 90, Transparency = SV_BLACK})
 
-        local cursor = new("Frame", area, {
+        local svCursor = new("Frame", svArea, {
             AnchorPoint = Vector2.new(0.5, 0.5),
-            Size = UDim2.new(0, 16, 0, 16),
+            Size = UDim2.new(0, 18, 0, 18),
             BackgroundTransparency = 1,
             BorderSizePixel = 0,
             ZIndex = 5,
             Active = false
         })
-        roundFull(cursor)
-        new("UIStroke", cursor, {
+        roundFull(svCursor)
+        new("UIStroke", svCursor, {
             Color = WHITE,
-            Thickness = 2,
+            Thickness = 2.5,
             ApplyStrokeMode = Enum.ApplyStrokeMode.Border
         })
 
-        local function placeCursor(color)
-            local h, s, v = color:ToHSV()
-            local y
-            if v >= 0.995 then
-                y = 0.5 * math.clamp((s - 0.1) / 0.9, 0, 1)
-            else
-                y = 0.5 + 0.5 * (1 - v)
-            end
-            cursor.Position = UDim2.new(h, 0, y, 0)
+        local hueHolder = new("Frame", container, {
+            Position = UDim2.new(0, 0, 1, -24),
+            Size = UDim2.new(1, 0, 0, 24),
+            BackgroundTransparency = 1,
+            BorderSizePixel = 0,
+            Active = true
+        })
+
+        local hueTrack = new("Frame", hueHolder, {
+            Position = UDim2.new(0, 12, 0.5, -5),
+            Size = UDim2.new(1, -24, 0, 10),
+            BackgroundColor3 = WHITE,
+            BorderSizePixel = 0
+        })
+        roundFull(hueTrack)
+        new("UIGradient", hueTrack, {Color = HUE_SEQUENCE})
+
+        local hueKnob = new("Frame", hueTrack, {
+            AnchorPoint = Vector2.new(0.5, 0.5),
+            Size = UDim2.new(0, 22, 0, 22),
+            Position = UDim2.new(h, 0, 0.5, 0),
+            BackgroundColor3 = Color3.fromHSV(h, 1, 1),
+            BorderSizePixel = 0,
+            ZIndex = 3,
+            Active = false
+        })
+        roundFull(hueKnob)
+        new("UIStroke", hueKnob, {
+            Color = WHITE,
+            Thickness = 3,
+            ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+        })
+
+        local function refreshVisuals()
+            svArea.BackgroundColor3 = Color3.fromHSV(h, 1, 1)
+            svCursor.Position = UDim2.new(s, 0, 1 - v, 0)
+            hueKnob.Position = UDim2.new(h, 0, 0.5, 0)
+            hueKnob.BackgroundColor3 = Color3.fromHSV(h, 1, 1)
         end
 
-        local function pick(pos)
-            local areaPos = area.AbsolutePosition
-            local areaSize = area.AbsoluteSize
+        local function emit()
+            onChange(Color3.fromHSV(h, s, v))
+        end
+
+        local function pickSV(pos)
+            local areaPos = svArea.AbsolutePosition
+            local areaSize = svArea.AbsoluteSize
             local inset = GuiService:GetGuiInset()
-            local x = math.clamp((pos.X - areaPos.X) / areaSize.X, 0, 1)
-            local y = math.clamp((pos.Y + inset.Y - areaPos.Y) / areaSize.Y, 0, 1)
-            local s, v
-            if y < 0.5 then
-                s = 0.1 + 0.9 * (y / 0.5)
-                v = 1
-            else
-                s = 1
-                v = 1 - ((y - 0.5) / 0.5)
-            end
-            cursor.Position = UDim2.new(x, 0, y, 0)
-            onChange(Color3.fromHSV(math.min(x, 0.999), s, math.clamp(v, 0, 1)))
+            s = math.clamp((pos.X - areaPos.X) / areaSize.X, 0, 1)
+            v = 1 - math.clamp((pos.Y + inset.Y - areaPos.Y) / areaSize.Y, 0, 1)
+            refreshVisuals()
+            emit()
         end
 
-        local picking = false
-        area.InputBegan:Connect(function(input)
+        local function pickHue(pos)
+            local trackPos = hueTrack.AbsolutePosition
+            local trackSize = hueTrack.AbsoluteSize
+            h = math.clamp((pos.X - trackPos.X) / trackSize.X, 0, 1)
+            refreshVisuals()
+            emit()
+        end
+
+        local dragMode = nil
+        local function beginDrag(mode, input)
+            dragMode = mode
+            if scroller then scroller.ScrollingEnabled = false end
+            if mode == "sv" then
+                pickSV(input.Position)
+            else
+                pickHue(input.Position)
+            end
+        end
+
+        svArea.InputBegan:Connect(function(input)
             if isPointer(input) then
-                picking = true
-                if scroller then scroller.ScrollingEnabled = false end
-                pick(input.Position)
+                beginDrag("sv", input)
+            end
+        end)
+        hueHolder.InputBegan:Connect(function(input)
+            if isPointer(input) then
+                beginDrag("hue", input)
             end
         end)
         UserInputService.InputChanged:Connect(function(input)
-            if picking and isMove(input) then
-                pick(input.Position)
+            if dragMode and isMove(input) then
+                if dragMode == "sv" then
+                    pickSV(input.Position)
+                else
+                    pickHue(input.Position)
+                end
             end
         end)
         UserInputService.InputEnded:Connect(function(input)
-            if picking and isPointer(input) then
-                picking = false
+            if dragMode and isPointer(input) then
+                dragMode = nil
                 if scroller then scroller.ScrollingEnabled = true end
             end
         end)
 
-        placeCursor(initialColor)
-        return area, placeCursor
+        local function setColor(color)
+            local nh, ns, nv = color:ToHSV()
+            if ns > 0.001 and nv > 0.001 then
+                h = nh
+            end
+            s = ns
+            v = nv
+            refreshVisuals()
+        end
+
+        refreshVisuals()
+        return container, setColor
     end
 
     do
@@ -382,115 +578,154 @@ function NemoZLibrary:CreateWindow(config)
         })
         pcall(function() IntroSound:Play() end)
 
-        local rng = Random.new()
-        local starTweens = {}
-        for _ = 1, 60 do
-            local starSize = rng:NextInteger(2, 4)
-            local star = new("Frame", IntroBackground, {
-                Size = UDim2.new(0, starSize, 0, starSize),
-                Position = UDim2.new(rng:NextNumber(), 0, rng:NextNumber(), 0),
-                BackgroundColor3 = WHITE,
-                BackgroundTransparency = rng:NextNumber(0.6, 0.95),
-                BorderSizePixel = 0,
-                ZIndex = 2
-            })
-            roundFull(star)
-            local twinkle = TweenService:Create(
-                star,
-                TweenInfo.new(rng:NextNumber(0.6, 1.8), Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true),
-                {BackgroundTransparency = rng:NextNumber(0, 0.25)}
-            )
-            twinkle:Play()
-            table.insert(starTweens, twinkle)
+        local camera = workspace.CurrentCamera
+        local viewport = camera and camera.ViewportSize or Vector2.new(1280, 720)
+        local unit = math.clamp(viewport.Y / 560, 0.5, 1.4)
+        local centerY = 0.42
+        local squareCount = 30
+        local armCount = 10
+
+        local function clamp01(x)
+            return math.clamp(x, 0, 1)
         end
 
-        local Spinner = new("Frame", IntroBackground, {
-            AnchorPoint = Vector2.new(0.5, 0.5),
-            Size = UDim2.new(0, 240, 0, 240),
-            Position = UDim2.new(0.5, 0, 0.45, 0),
-            BackgroundTransparency = 1,
-            BorderSizePixel = 0,
-            ZIndex = 3
-        })
+        local function smooth(x)
+            x = clamp01(x)
+            return x * x * (3 - 2 * x)
+        end
 
-        local squareCount = 24
+        local function lerp(a, b, x)
+            return a + (b - a) * x
+        end
+
+        local blocks = {}
         for i = 0, squareCount - 1 do
-            local angle = (i / squareCount) * math.pi * 2
-            local outer = (i % 2 == 0)
-            local radius = outer and 98 or 80
-            local size
-            if outer then
-                size = 10 + 8 * (0.5 + 0.5 * math.sin(angle))
-            else
-                size = 18 + 8 * (0.5 + 0.5 * math.cos(angle))
-            end
-            local square = new("Frame", Spinner, {
+            local frame = new("Frame", IntroBackground, {
                 AnchorPoint = Vector2.new(0.5, 0.5),
-                Size = UDim2.new(0, size, 0, size),
-                Position = UDim2.new(0.5, math.cos(angle) * radius, 0.5, math.sin(angle) * radius),
-                Rotation = math.deg(angle) + 25,
+                Size = UDim2.new(0, 0, 0, 0),
+                Position = UDim2.new(0.5, 0, centerY, 0),
                 BackgroundColor3 = Theme.Primary,
                 BorderSizePixel = 0,
+                Visible = false,
                 ZIndex = 3
             })
-            round(square, math.floor(size * 0.3))
-            new("UIStroke", square, {
-                Color = mix(Theme.Primary, 0.4),
+            new("UICorner", frame, {CornerRadius = UDim.new(0.28, 0)})
+            local stroke = new("UIStroke", frame, {
+                Color = mix(Theme.Primary, 0.45),
                 Thickness = 1.5,
-                Transparency = 0.5,
+                Transparency = 0.55,
                 ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+            })
+            local group = i % 3
+            table.insert(blocks, {
+                Frame = frame,
+                Stroke = stroke,
+                Index = i,
+                Group = group,
+                Arm = (i - group) / 3
             })
         end
 
-        local spinConnection = RunService.RenderStepped:Connect(function(dt)
-            Spinner.Rotation = (Spinner.Rotation + dt * 90) % 360
-        end)
+        local titleSize = math.max(22, math.floor(38 * unit))
+        local titleHeight = titleSize + 16
+        local textWidth = TextService:GetTextSize(Name, titleSize, Enum.Font.GothamMedium, Vector2.new(2000, 200)).X + 8
 
-        local IntroTitle = new("TextLabel", IntroBackground, {
-            AnchorPoint = Vector2.new(0.5, 0),
-            Size = UDim2.new(0.8, 0, 0, 60),
-            Position = UDim2.new(0.5, 0, 0.45, 150),
+        local TextClip = new("Frame", IntroBackground, {
+            Size = UDim2.new(0, 0, 0, titleHeight),
+            Position = UDim2.new(0.5, -textWidth / 2, centerY, math.floor(170 * unit)),
             BackgroundTransparency = 1,
-            Text = "",
-            TextColor3 = Color3.fromRGB(235, 240, 255),
-            Font = Enum.Font.GothamBold,
-            TextSize = 42,
-            TextXAlignment = Enum.TextXAlignment.Center,
+            BorderSizePixel = 0,
+            ClipsDescendants = true,
             ZIndex = 4
         })
 
-        task.spawn(function()
-            local total = utf8.len(Name) or #Name
-            if total == 0 then return end
-            local step = math.min(3 / total, 0.25)
-            task.wait(0.6)
-            for i = 1, total do
-                if not IntroTitle.Parent then return end
-                local nextByte = utf8.offset(Name, i + 1)
-                IntroTitle.Text = string.sub(Name, 1, (nextByte or (#Name + 1)) - 1)
-                task.wait(step)
+        local GhostTitle = new("TextLabel", TextClip, {
+            Size = UDim2.new(0, textWidth, 1, 0),
+            Position = UDim2.new(0, 2, 0, 0),
+            BackgroundTransparency = 1,
+            Text = Name,
+            TextColor3 = Color3.fromRGB(80, 220, 255),
+            TextTransparency = 0.45,
+            Font = Enum.Font.GothamMedium,
+            TextSize = titleSize,
+            TextXAlignment = Enum.TextXAlignment.Left,
+            ZIndex = 4
+        })
+
+        local IntroTitle = new("TextLabel", TextClip, {
+            Size = UDim2.new(0, textWidth, 1, 0),
+            Position = UDim2.new(0, 0, 0, 0),
+            BackgroundTransparency = 1,
+            Text = Name,
+            TextColor3 = Color3.fromRGB(245, 248, 255),
+            Font = Enum.Font.GothamMedium,
+            TextSize = titleSize,
+            TextXAlignment = Enum.TextXAlignment.Left,
+            ZIndex = 5
+        })
+
+        local EdgeGlow = new("Frame", TextClip, {
+            Size = UDim2.new(0, 4, 1, 0),
+            Position = UDim2.new(1, -4, 0, 0),
+            BackgroundColor3 = Color3.fromRGB(120, 240, 255),
+            BorderSizePixel = 0,
+            ZIndex = 6
+        })
+
+        local startClock = os.clock()
+        local introConnection = RunService.RenderStepped:Connect(function()
+            local t = os.clock() - startClock
+            local grow = smooth(t / 0.9)
+            local shrink = smooth((t - 0.9) / 1.3)
+            local bloom = smooth((t - 2.2) / 1.6)
+            local fade = 1 - smooth((t - 4.2) / 0.8)
+            local spin = t * 1.0 + 2.2 * smooth(t / 3)
+            local progress = grow * squareCount
+
+            for _, item in ipairs(blocks) do
+                local group = item.Group
+                local pop = smooth((progress - item.Index) / 2)
+                local armAngle = (item.Arm / armCount) * math.pi * 2
+                local angle = armAngle + group * lerp(0.2094, 0.34, bloom) - math.pi / 2 + spin
+                local radius = (lerp(100, 62 + group * 5, shrink) + group * 15 * bloom) * unit
+                local size = (lerp(26, 15, shrink) - group * 4.5 * bloom) * unit * pop
+                local frame = item.Frame
+                local visible = size > 0.6 and fade > 0.01
+                frame.Visible = visible
+                if visible then
+                    frame.Size = UDim2.new(0, size, 0, size)
+                    frame.Position = UDim2.new(0.5, math.cos(angle) * radius, centerY, math.sin(angle) * radius)
+                    frame.Rotation = math.deg(angle) + 30
+                    frame.BackgroundTransparency = 1 - fade
+                    item.Stroke.Transparency = 0.55 + 0.45 * (1 - fade)
+                end
             end
+
+            if t > 0.9 and t < 2.4 then
+                GhostTitle.Position = UDim2.new(0, 2 + math.noise(t * 30, 1.5, 0) * 10, 0, math.noise(t * 25, 3.1, 0) * 3)
+                EdgeGlow.BackgroundTransparency = 0.5 + math.noise(t * 40, 7.7, 0)
+            end
+        end)
+
+        task.delay(0.9, function()
+            if not IntroGui.Parent then return end
+            tween(TextClip, 1.3, {Size = UDim2.new(0, textWidth, 0, titleHeight)}, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut)
+        end)
+
+        task.delay(2.3, function()
+            if not IntroGui.Parent then return end
+            tween(EdgeGlow, 0.4, {BackgroundTransparency = 1}, Enum.EasingStyle.Sine)
+            tween(GhostTitle, 0.5, {TextTransparency = 1}, Enum.EasingStyle.Sine)
         end)
 
         task.delay(4.2, function()
             if not IntroGui.Parent then return end
-            for _, twinkle in ipairs(starTweens) do
-                twinkle:Cancel()
-            end
-            for _, item in ipairs(IntroBackground:GetDescendants()) do
-                if item:IsA("Frame") then
-                    tween(item, 0.8, {BackgroundTransparency = 1}, Enum.EasingStyle.Sine)
-                elseif item:IsA("TextLabel") then
-                    tween(item, 0.8, {TextTransparency = 1}, Enum.EasingStyle.Sine)
-                elseif item:IsA("UIStroke") then
-                    tween(item, 0.8, {Transparency = 1}, Enum.EasingStyle.Sine)
-                end
-            end
+            tween(IntroTitle, 0.8, {TextTransparency = 1}, Enum.EasingStyle.Sine)
             tween(IntroBackground, 0.8, {BackgroundTransparency = 1}, Enum.EasingStyle.Sine)
         end)
 
         task.delay(5, function()
-            spinConnection:Disconnect()
+            introConnection:Disconnect()
             IntroSound:Stop()
             IntroGui:Destroy()
             IntroDone = true
@@ -519,7 +754,12 @@ function NemoZLibrary:CreateWindow(config)
         Visible = false
     })
 
-    local MainAura = addAura(MainWindow, 15, MAIN_EXTRAS, MAIN_TRANSPARENCY)
+    addAura(MainWindow, MAIN_EXTRAS, MAIN_TRANSPARENCY, {
+        group = MainWindow,
+        amplitude = 5,
+        rotate = true,
+        fast = true
+    })
 
     local Body = new("Frame", MainWindow, {
         Name = "Body",
@@ -536,16 +776,6 @@ function NemoZLibrary:CreateWindow(config)
         ApplyStrokeMode = Enum.ApplyStrokeMode.Border
     })
     bindPrimary(MainStroke, "Color", 0)
-
-    local auraAngle = 0
-    RunService.Heartbeat:Connect(function(dt)
-        if MainWindow.Visible then
-            auraAngle = (auraAngle + dt * 25) % 360
-            for index, gradient in ipairs(MainAura) do
-                gradient.Rotation = auraAngle + index * 30
-            end
-        end
-    end)
 
     local mainDragging, mainDragStart, mainStartPos
 
@@ -767,7 +997,7 @@ function NemoZLibrary:CreateWindow(config)
                 BackgroundTransparency = 1,
                 BorderSizePixel = 0
             })
-            addAura(holder, 12, COMPONENT_EXTRAS, COMPONENT_TRANSPARENCY)
+            addAura(holder, COMPONENT_EXTRAS, COMPONENT_TRANSPARENCY, {group = HomePage, amplitude = 2})
 
             local card = new("Frame", holder, {
                 Size = UDim2.new(1, 0, 1, 0),
@@ -778,7 +1008,7 @@ function NemoZLibrary:CreateWindow(config)
             addStroke(card, 1.5)
 
             new("TextLabel", card, {
-                Size = UDim2.new(0.5, 0, 0, 26),
+                Size = UDim2.new(0.4, 0, 0, 26),
                 Position = UDim2.new(0, 15, 0, 6),
                 BackgroundTransparency = 1,
                 Text = pickerTitle,
@@ -788,53 +1018,96 @@ function NemoZLibrary:CreateWindow(config)
                 TextXAlignment = Enum.TextXAlignment.Left
             })
 
-            local hexLabel = new("TextLabel", card, {
-                Size = UDim2.new(0, 80, 0, 26),
-                Position = UDim2.new(1, -135, 0, 6),
-                BackgroundTransparency = 1,
-                TextColor3 = MUTED,
+            local hexBox = new("TextBox", card, {
+                Size = UDim2.new(0, 84, 0, 24),
+                Position = UDim2.new(1, -143, 0, 8),
+                Text = "",
+                TextColor3 = WHITE,
                 Font = Enum.Font.GothamMedium,
                 TextSize = 12,
-                TextXAlignment = Enum.TextXAlignment.Right
+                BorderSizePixel = 0,
+                ClearTextOnFocus = false
             })
+            bindBg(hexBox, "BackgroundColor3", -0.4)
+            round(hexBox, 8)
 
             local swatch = new("Frame", card, {
                 Size = UDim2.new(0, 34, 0, 20),
-                Position = UDim2.new(1, -49, 0, 9),
+                Position = UDim2.new(1, -49, 0, 10),
                 BorderSizePixel = 0
             })
             round(swatch, 8)
 
+            local setPicker
+
             local function setLabels(color)
                 swatch.BackgroundColor3 = color
-                hexLabel.Text = toHex(color)
+                hexBox.Text = toHex(color)
             end
 
-            local _, place = createGradientPicker(
+            local function apply(color)
+                Theme[key] = color
+                setLabels(color)
+                fireTheme()
+                scheduleSave()
+            end
+
+            local _, place = createColorPickerCore(
                 card,
                 UDim2.new(0, 12, 0, 38),
                 UDim2.new(1, -24, 1, -50),
                 Theme[key],
-                function(color)
-                    Theme[key] = color
-                    setLabels(color)
-                    fireTheme()
-                    scheduleSave()
-                end,
+                apply,
                 HomePage
             )
-
+            setPicker = place
             setLabels(Theme[key])
+
+            hexBox.FocusLost:Connect(function()
+                local parsed = parseColor(hexBox.Text)
+                if parsed then
+                    setPicker(parsed)
+                    apply(parsed)
+                else
+                    hexBox.Text = toHex(Theme[key])
+                end
+            end)
+
             table.insert(HomePickers, function()
-                place(Theme[key])
+                setPicker(Theme[key])
                 setLabels(Theme[key])
             end)
         end
 
         makeSection(HomePage, "Theme Colors")
-        createHomePicker("Primary  " .. toHex(DEFAULT_PRIMARY), "Primary")
-        createHomePicker("Background  " .. toHex(DEFAULT_BACKGROUND), "Background")
+        createHomePicker("Primary Color", "Primary")
+        createHomePicker("Background Color", "Background")
     end
+
+    local auraFrame = 0
+    RunService.Heartbeat:Connect(function(dt)
+        if not MainWindow.Visible then return end
+        auraFrame = auraFrame + 1
+        local now = os.clock()
+        local blend = math.min(1, dt * 10)
+        for _, entry in ipairs(AuraRegistry) do
+            local group = entry.Group
+            local active = group.Visible and (group == MainWindow or PageContainer.Visible)
+            if active and (entry.Fast or (auraFrame + entry.Phase) % 2 == 0) then
+                entry.Boost = entry.Boost + (entry.BoostTarget - entry.Boost) * math.min(1, blend * (entry.Fast and 1 or 2))
+                local t = now * entry.Speed
+                local nx = math.noise(t, entry.Seed, 0)
+                local ny = math.noise(t, entry.Seed, 11.7)
+                local nf = math.noise(t * 2.3, entry.Seed, 23.4)
+                entry.Image.Position = UDim2.new(0.5, nx * entry.Amplitude * 2, 0.5, ny * entry.Amplitude * 2)
+                entry.Scale.Scale = 1 + nf * 0.1 + entry.Boost * 0.04
+                entry.Image.ImageTransparency = math.clamp(entry.Base + nf * 0.14 - entry.Boost * 0.12, 0.05, 0.98)
+                if entry.Rotate then
+                    entry.Gradient.Rotation = (now * 20 + entry.Index * 35) % 360
+                end
+            end
+        end
+    end)
 
     local function refreshHome()
         for _, refresh in ipairs(HomePickers) do
@@ -1097,7 +1370,7 @@ function NemoZLibrary:CreateWindow(config)
         new("UIPadding", page, {PaddingTop = UDim.new(0, 20)})
 
         local pageLayout = new("UIListLayout", page, {
-            Padding = UDim.new(0, 18),
+            Padding = UDim.new(0, 22),
             HorizontalAlignment = Enum.HorizontalAlignment.Center,
             SortOrder = Enum.SortOrder.LayoutOrder
         })
@@ -1133,18 +1406,20 @@ function NemoZLibrary:CreateWindow(config)
             page.Visible = true
         end
 
-        local function createHolder(height, radius)
+        local function createHolder(height)
             local holder = new("Frame", page, {
                 Size = UDim2.new(0.9, 0, 0, height),
                 BackgroundTransparency = 1,
                 BorderSizePixel = 0
             })
-            addAura(holder, radius, COMPONENT_EXTRAS, COMPONENT_TRANSPARENCY)
-            return holder
+            local aura = addAura(holder, COMPONENT_EXTRAS, COMPONENT_TRANSPARENCY, {group = page, amplitude = 2})
+            return holder, aura
         end
 
         local function createSurface(holder, className, props)
             local base = {
+                AnchorPoint = Vector2.new(0.5, 0.5),
+                Position = UDim2.new(0.5, 0, 0.5, 0),
                 Size = UDim2.new(1, 0, 1, 0),
                 BorderSizePixel = 0
             }
@@ -1177,7 +1452,7 @@ function NemoZLibrary:CreateWindow(config)
         end
 
         function TabData:CreateButton(btnName, callback)
-            local holder = createHolder(45, 8)
+            local holder, aura = createHolder(45)
             local btn = createSurface(holder, "TextButton", {
                 Text = "  " .. btnName,
                 TextColor3 = WHITE,
@@ -1192,6 +1467,8 @@ function NemoZLibrary:CreateWindow(config)
                 BackgroundTransparency = 1,
                 Image = "rbxassetid://12333784627"
             })
+
+            attachPressFx(btn, aura)
 
             btn.MouseEnter:Connect(function()
                 tween(btn, 0.15, {BackgroundColor3 = mix(Theme.Background, -0.1)})
@@ -1210,7 +1487,7 @@ function NemoZLibrary:CreateWindow(config)
 
         function TabData:CreateToggle(toggleName, callback)
             local state = false
-            local holder = createHolder(45, 8)
+            local holder, aura = createHolder(45)
             local btn = createSurface(holder, "TextButton", {
                 Text = "  " .. toggleName,
                 TextColor3 = WHITE,
@@ -1237,6 +1514,8 @@ function NemoZLibrary:CreateWindow(config)
             onTheme(function()
                 sliderBg.BackgroundColor3 = state and Theme.Primary or mix(Theme.Background, -0.4)
             end)
+
+            attachPressFx(btn, aura, 1.015, 0.97)
 
             btn.MouseButton1Click:Connect(function()
                 state = not state
@@ -1616,7 +1895,7 @@ function NemoZLibrary:CreateWindow(config)
 
         function TabData:CreateColorPicker(pickerName, defaultColor, callback)
             local currentColor = defaultColor or DEFAULT_PRIMARY
-            local holder = createHolder(45, 8)
+            local holder = createHolder(45)
             local container = createSurface(holder, "Frame", {ClipsDescendants = true})
 
             local topBar = new("TextButton", container, {
@@ -1627,16 +1906,18 @@ function NemoZLibrary:CreateWindow(config)
 
             createTitle(topBar, pickerName, 0.4)
 
-            local hexLabel = new("TextLabel", topBar, {
-                Size = UDim2.new(0, 80, 1, 0),
-                Position = UDim2.new(1, -145, 0, 0),
-                BackgroundTransparency = 1,
+            local hexBox = new("TextBox", topBar, {
+                Size = UDim2.new(0, 84, 0, 24),
+                Position = UDim2.new(1, -149, 0.5, -12),
                 Text = toHex(currentColor),
-                TextColor3 = MUTED,
+                TextColor3 = WHITE,
                 Font = Enum.Font.GothamMedium,
                 TextSize = 12,
-                TextXAlignment = Enum.TextXAlignment.Right
+                BorderSizePixel = 0,
+                ClearTextOnFocus = false
             })
+            bindBg(hexBox, "BackgroundColor3", -0.4)
+            round(hexBox, 8)
 
             local swatch = new("Frame", topBar, {
                 Size = UDim2.new(0, 40, 0, 22),
@@ -1646,27 +1927,42 @@ function NemoZLibrary:CreateWindow(config)
             })
             round(swatch, 8)
 
-            createGradientPicker(
+            local setPicker
+
+            local function apply(color)
+                currentColor = color
+                swatch.BackgroundColor3 = color
+                hexBox.Text = toHex(color)
+                if callback then
+                    pcall(function() callback(color) end)
+                end
+            end
+
+            local _, place = createColorPickerCore(
                 container,
                 UDim2.new(0, 15, 0, 55),
-                UDim2.new(1, -30, 0, 125),
+                UDim2.new(1, -30, 0, 140),
                 currentColor,
-                function(color)
-                    currentColor = color
-                    swatch.BackgroundColor3 = color
-                    hexLabel.Text = toHex(color)
-                    if callback then
-                        pcall(function() callback(color) end)
-                    end
-                end,
+                apply,
                 page
             )
+            setPicker = place
+
+            hexBox.FocusLost:Connect(function()
+                local parsed = parseColor(hexBox.Text)
+                if parsed then
+                    setPicker(parsed)
+                    apply(parsed)
+                else
+                    hexBox.Text = toHex(currentColor)
+                end
+            end)
 
             local isExpanded = false
             topBar.MouseButton1Click:Connect(function()
                 isExpanded = not isExpanded
                 tween(holder, 0.25, {
-                    Size = UDim2.new(0.9, 0, 0, isExpanded and 192 or 45)
+                    Size = UDim2.new(0.9, 0, 0, isExpanded and 210 or 45)
                 })
             end)
 
@@ -1689,14 +1985,15 @@ function NemoZLibrary:CreateWindow(config)
                 end
             end
 
-            local holder = createHolder(45, 8)
+            local holder, aura = createHolder(45)
             local container = createSurface(holder, "Frame")
 
             createTitle(container, bindName, 0.4)
 
             local keyButton = new("TextButton", container, {
+                AnchorPoint = Vector2.new(0.5, 0.5),
                 Size = UDim2.new(0, 90, 0, 28),
-                Position = UDim2.new(1, -105, 0.5, -14),
+                Position = UDim2.new(1, -60, 0.5, 0),
                 Text = "",
                 TextColor3 = WHITE,
                 Font = Enum.Font.GothamBold,
@@ -1707,6 +2004,7 @@ function NemoZLibrary:CreateWindow(config)
             bindBg(keyButton, "BackgroundColor3", -0.4)
             round(keyButton, 8)
             local keyStroke = addStroke(keyButton, 1.2)
+            attachPressFx(keyButton, aura, 1.04, 0.94)
 
             bind.Refresh = function()
                 if bind.Key == Enum.KeyCode.Unknown then
