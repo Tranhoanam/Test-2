@@ -561,8 +561,6 @@ function NemoZLibrary:CreateWindow(config)
         })
         pcall(function() IntroSound:Play() end)
 
-        local INTRO_BLUE = config.IntroColor or Color3.fromRGB(16, 64, 255)
-        local INTRO_BLUE_LIGHT = INTRO_BLUE:Lerp(WHITE, 0.25)
         local BLOCKS = 26
         local TOTAL, FADE = 4.1, 0.5
         local rng = Random.new()
@@ -578,7 +576,7 @@ function NemoZLibrary:CreateWindow(config)
                 AnchorPoint = Vector2.new(0.5, 0.5),
                 Size = UDim2.fromOffset(10, 10),
                 Position = UDim2.fromOffset(-200, -200),
-                BackgroundColor3 = INTRO_BLUE:Lerp(INTRO_BLUE_LIGHT, rng:NextNumber()),
+                BackgroundColor3 = Theme.Primary,
                 BorderSizePixel = 0,
                 Visible = false,
                 ZIndex = 3
@@ -587,6 +585,7 @@ function NemoZLibrary:CreateWindow(config)
             blocks[#blocks + 1] = {
                 i = i,
                 frame = frame,
+                tint = rng:NextNumber(),
                 delay = (i / BLOCKS) * 0.35 + rng:NextNumber() * 0.12,
                 startX = rng:NextNumber(-0.45, 0.45),
                 phase = rng:NextNumber() * math.pi * 2,
@@ -594,6 +593,18 @@ function NemoZLibrary:CreateWindow(config)
                 x = 0, y = 0
             }
         end
+
+        -- Đồng bộ màu khối với Theme.Primary (hoặc config.IntroColor nếu có)
+        local function recolorBlocks()
+            local baseColor = config.IntroColor or Theme.Primary
+            local lightColor = baseColor:Lerp(WHITE, 0.25)
+            for _, b in ipairs(blocks) do
+                if b.frame and b.frame.Parent then
+                    b.frame.BackgroundColor3 = baseColor:Lerp(lightColor, b.tint)
+                end
+            end
+        end
+        onTheme(recolorBlocks)
 
         -- Vệt sáng lóe
         local sparks = {}
@@ -658,6 +669,12 @@ function NemoZLibrary:CreateWindow(config)
             if finished then return end
             finished = true
             if conn then conn:Disconnect() end
+            for index, listener in ipairs(ThemeListeners) do
+                if listener == recolorBlocks then
+                    table.remove(ThemeListeners, index)
+                    break
+                end
+            end
             pcall(function() IntroSound:Stop() end)
             IntroGui:Destroy()
             IntroDone = true
