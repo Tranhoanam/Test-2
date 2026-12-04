@@ -207,6 +207,17 @@ function NemoZLibrary:CreateWindow(config)
         end
     end
 
+    local themePending = false
+    local function requestTheme()
+        themePending = true
+    end
+    RunService.Heartbeat:Connect(function()
+        if themePending then
+            themePending = false
+            fireTheme()
+        end
+    end)
+
     local function bindBg(obj, prop, amount)
         onTheme(function()
             obj[prop] = mix(Theme.Background, amount)
@@ -283,7 +294,17 @@ function NemoZLibrary:CreateWindow(config)
                 Active = false
             })
             local scale = new("UIScale", layer, {Scale = 1})
-            local gradient = new("UIGradient", layer, {Rotation = 45 + index * 20})
+            local fadeOffset = (index % 3) * 0.08
+            local gradient = new("UIGradient", layer, {
+                Rotation = 45 + index * 20,
+                Transparency = NumberSequence.new({
+                    NumberSequenceKeypoint.new(0, fadeOffset),
+                    NumberSequenceKeypoint.new(0.3, 0.5 - fadeOffset),
+                    NumberSequenceKeypoint.new(0.55, 0.12 + fadeOffset),
+                    NumberSequenceKeypoint.new(0.8, 0.55),
+                    NumberSequenceKeypoint.new(1, 0.2 + fadeOffset)
+                })
+            })
             onTheme(function()
                 gradient.Color = buildAuraColors(Theme.Primary)
             end)
@@ -580,10 +601,16 @@ function NemoZLibrary:CreateWindow(config)
 
         local camera = workspace.CurrentCamera
         local viewport = camera and camera.ViewportSize or Vector2.new(1280, 720)
-        local unit = math.clamp(viewport.Y / 560, 0.5, 1.4)
+        local unit = math.clamp(math.min(viewport.X, viewport.Y) / 560, 0.5, 1.6)
         local centerY = 0.42
-        local squareCount = 30
-        local armCount = 10
+        local arcCount = 14
+        local outerCount = 20
+        local innerCount = 14
+        local sparkCount = 14
+        local introColor = config.IntroColor or Theme.Primary
+        local glowColor = mix(introColor, 0.5)
+        local sparkColor = mix(introColor, 0.75)
+        local rng = Random.new()
 
         local function clamp01(x)
             return math.clamp(x, 0, 1)
@@ -598,31 +625,74 @@ function NemoZLibrary:CreateWindow(config)
             return a + (b - a) * x
         end
 
-        local blocks = {}
-        for i = 0, squareCount - 1 do
+        local function makeBlock(color)
             local frame = new("Frame", IntroBackground, {
                 AnchorPoint = Vector2.new(0.5, 0.5),
                 Size = UDim2.new(0, 0, 0, 0),
                 Position = UDim2.new(0.5, 0, centerY, 0),
-                BackgroundColor3 = Theme.Primary,
+                BackgroundColor3 = color,
+                BackgroundTransparency = 1,
                 BorderSizePixel = 0,
                 Visible = false,
                 ZIndex = 3
             })
             new("UICorner", frame, {CornerRadius = UDim.new(0.28, 0)})
             local stroke = new("UIStroke", frame, {
-                Color = mix(Theme.Primary, 0.45),
+                Color = glowColor,
                 Thickness = 1.5,
-                Transparency = 0.55,
+                Transparency = 1,
                 ApplyStrokeMode = Enum.ApplyStrokeMode.Border
             })
-            local group = i % 3
-            table.insert(blocks, {
-                Frame = frame,
-                Stroke = stroke,
-                Index = i,
-                Group = group,
-                Arm = (i - group) / 3
+            return {Frame = frame, Stroke = stroke}
+        end
+
+        local function place(block, x, y, size, rotation, alpha)
+            local frame = block.Frame
+            if size < 0.6 or alpha <= 0.01 then
+                frame.Visible = false
+                return
+            end
+            frame.Visible = true
+            frame.Size = UDim2.new(0, size, 0, size)
+            frame.Position = UDim2.new(0.5, x, centerY, y)
+            frame.Rotation = rotation
+            frame.BackgroundTransparency = 1 - alpha
+            block.Stroke.Transparency = 1 - alpha * 0.45
+        end
+
+        local outer = {}
+        for i = 1, outerCount do
+            table.insert(outer, {
+                Block = makeBlock(introColor),
+                Angle = math.rad(-30 + (i - 1) * 18),
+                Size = 17 + 13 * math.abs(math.sin((i - 1) * 0.9)),
+                Phase = i * 1.7,
+                StartX = rng:NextNumber(-0.5, 0.5),
+                StartY = rng:NextNumber(60, 170),
+                Delay = (i - 1) * 0.045,
+                Tilt = rng:NextInteger(-14, 14)
+            })
+        end
+
+        local inner = {}
+        for j = 1, innerCount do
+            table.insert(inner, {
+                Block = makeBlock(introColor),
+                Angle = (j - 1) * (math.pi * 2 / innerCount),
+                Size = 9 + 8 * math.abs(math.cos((j - 1) * 1.3)),
+                Phase = j * 2.3
+            })
+        end
+
+        local sparks = {}
+        for _ = 1, sparkCount do
+            table.insert(sparks, {
+                Block = makeBlock(sparkColor),
+                Angle = rng:NextNumber(0, math.pi * 2),
+                Radius = rng:NextNumber(1.12, 1.5),
+                Size = rng:NextNumber(3, 6),
+                Seed = rng:NextNumber(0, 100),
+                Rate = rng:NextNumber(4, 9)
             })
         end
 
@@ -639,89 +709,104 @@ function NemoZLibrary:CreateWindow(config)
             ZIndex = 4
         })
 
-        local GhostTitle = new("TextLabel", TextClip, {
-            Size = UDim2.new(0, textWidth, 1, 0),
-            Position = UDim2.new(0, 2, 0, 0),
-            BackgroundTransparency = 1,
-            Text = Name,
-            TextColor3 = Color3.fromRGB(80, 220, 255),
-            TextTransparency = 0.45,
-            Font = Enum.Font.GothamMedium,
-            TextSize = titleSize,
-            TextXAlignment = Enum.TextXAlignment.Left,
-            ZIndex = 4
-        })
+        local function makeTitle(color, zIndex)
+            return new("TextLabel", TextClip, {
+                Size = UDim2.new(0, textWidth, 1, 0),
+                Position = UDim2.new(0, 0, 0, 0),
+                BackgroundTransparency = 1,
+                Text = Name,
+                TextColor3 = color,
+                TextTransparency = 1,
+                Font = Enum.Font.GothamMedium,
+                TextSize = titleSize,
+                TextXAlignment = Enum.TextXAlignment.Left,
+                ZIndex = zIndex
+            })
+        end
 
-        local IntroTitle = new("TextLabel", TextClip, {
-            Size = UDim2.new(0, textWidth, 1, 0),
-            Position = UDim2.new(0, 0, 0, 0),
-            BackgroundTransparency = 1,
-            Text = Name,
-            TextColor3 = Color3.fromRGB(245, 248, 255),
-            Font = Enum.Font.GothamMedium,
-            TextSize = titleSize,
-            TextXAlignment = Enum.TextXAlignment.Left,
-            ZIndex = 5
-        })
+        local GhostUp = makeTitle(Color3.fromRGB(245, 248, 255), 4)
+        local GhostDown = makeTitle(Color3.fromRGB(245, 248, 255), 4)
+        local GhostCyan = makeTitle(Color3.fromRGB(80, 230, 255), 4)
+        local GhostBlue = makeTitle(Color3.fromRGB(40, 90, 255), 4)
+        local IntroTitle = makeTitle(Color3.fromRGB(245, 248, 255), 5)
 
         local EdgeGlow = new("Frame", TextClip, {
-            Size = UDim2.new(0, 4, 1, 0),
-            Position = UDim2.new(1, -4, 0, 0),
-            BackgroundColor3 = Color3.fromRGB(120, 240, 255),
+            Size = UDim2.new(0, 3, 1, -10),
+            Position = UDim2.new(1, -3, 0, 5),
+            BackgroundColor3 = Color3.fromRGB(150, 240, 255),
+            BackgroundTransparency = 1,
             BorderSizePixel = 0,
             ZIndex = 6
         })
 
+        local bottomDistance = viewport.Y * (1 - centerY)
         local startClock = os.clock()
         local introConnection = RunService.RenderStepped:Connect(function()
             local t = os.clock() - startClock
-            local grow = smooth(t / 0.9)
-            local shrink = smooth((t - 0.9) / 1.3)
-            local bloom = smooth((t - 2.2) / 1.6)
             local fade = 1 - smooth((t - 4.2) / 0.8)
-            local spin = t * 1.0 + 2.2 * smooth(t / 3)
-            local progress = grow * squareCount
+            local shrink = smooth((t - 1.0) / 1.3)
+            local ringScale = lerp(1.5, 0.82, shrink)
+            local sizeScale = lerp(1.35, 0.85, shrink)
+            local radiusOuter = 150 * ringScale * unit
+            local radiusInner = 108 * ringScale * unit
+            local s = math.max(0, t - 1.8)
+            local spin = s * s / (1 + s) * 0.9
+            local pulseRamp = smooth((t - 1.6) / 1.0)
 
-            for _, item in ipairs(blocks) do
-                local group = item.Group
-                local pop = smooth((progress - item.Index) / 2)
-                local armAngle = (item.Arm / armCount) * math.pi * 2
-                local angle = armAngle + group * lerp(0.2094, 0.34, bloom) - math.pi / 2 + spin
-                local radius = (lerp(100, 62 + group * 5, shrink) + group * 15 * bloom) * unit
-                local size = (lerp(26, 15, shrink) - group * 4.5 * bloom) * unit * pop
-                local frame = item.Frame
-                local visible = size > 0.6 and fade > 0.01
-                frame.Visible = visible
-                if visible then
-                    frame.Size = UDim2.new(0, size, 0, size)
-                    frame.Position = UDim2.new(0.5, math.cos(angle) * radius, centerY, math.sin(angle) * radius)
-                    frame.Rotation = math.deg(angle) + 30
-                    frame.BackgroundTransparency = 1 - fade
-                    item.Stroke.Transparency = 0.55 + 0.45 * (1 - fade)
+            IntroBackground.BackgroundTransparency = 1 - fade
+
+            for i, item in ipairs(outer) do
+                local x, y, size, alpha
+                if i <= arcCount then
+                    local p = smooth((t - item.Delay) / 0.95)
+                    local angle = item.Angle + spin
+                    x = lerp(item.StartX * viewport.X, math.cos(angle) * radiusOuter, p)
+                    y = lerp(bottomDistance + item.StartY * unit, math.sin(angle) * radiusOuter, p)
+                    size = item.Size * unit * sizeScale * lerp(0.35, 1, p)
+                    alpha = fade * clamp01(p * 1.5)
+                    size = size * (1 + 0.2 * pulseRamp * math.sin(t * 2.4 + item.Phase))
+                    place(item.Block, x, y, size, math.deg(angle) + 30 + item.Tilt, alpha)
+                else
+                    local g = smooth((t - 1.6 - (i - arcCount - 1) * 0.07) / 0.7)
+                    local angle = lerp(outer[arcCount].Angle, item.Angle, g) + spin
+                    x = math.cos(angle) * radiusOuter
+                    y = math.sin(angle) * radiusOuter
+                    size = item.Size * unit * sizeScale * g * (1 + 0.2 * pulseRamp * math.sin(t * 2.4 + item.Phase))
+                    alpha = fade * clamp01(g * 2)
+                    place(item.Block, x, y, size, math.deg(angle) + 30 + item.Tilt, alpha)
                 end
             end
 
-            if t > 0.9 and t < 2.4 then
-                GhostTitle.Position = UDim2.new(0, 2 + math.noise(t * 30, 1.5, 0) * 10, 0, math.noise(t * 25, 3.1, 0) * 3)
-                EdgeGlow.BackgroundTransparency = 0.5 + math.noise(t * 40, 7.7, 0)
+            for j, item in ipairs(inner) do
+                local g = smooth((t - 1.9 - (j - 1) * 0.04) / 0.6)
+                local angle = item.Angle - spin * 1.4
+                local size = item.Size * unit * sizeScale * g * (1 + 0.25 * pulseRamp * math.sin(t * 2.9 + item.Phase))
+                place(item.Block, math.cos(angle) * radiusInner, math.sin(angle) * radiusInner, size, math.deg(angle) + 30, fade * clamp01(g * 2))
             end
-        end)
 
-        task.delay(0.9, function()
-            if not IntroGui.Parent then return end
-            tween(TextClip, 1.3, {Size = UDim2.new(0, textWidth, 0, titleHeight)}, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut)
-        end)
+            local sparkRamp = smooth((t - 0.9) / 0.6)
+            for _, item in ipairs(sparks) do
+                local flash = math.max(0, math.sin(t * item.Rate + item.Seed)) ^ 6
+                local angle = item.Angle + spin * 0.7
+                local radius = radiusOuter * item.Radius
+                place(item.Block, math.cos(angle) * radius, math.sin(angle) * radius, item.Size * unit * (0.6 + flash), math.deg(angle), fade * flash * sparkRamp)
+            end
 
-        task.delay(2.3, function()
-            if not IntroGui.Parent then return end
-            tween(EdgeGlow, 0.4, {BackgroundTransparency = 1}, Enum.EasingStyle.Sine)
-            tween(GhostTitle, 0.5, {TextTransparency = 1}, Enum.EasingStyle.Sine)
-        end)
-
-        task.delay(4.2, function()
-            if not IntroGui.Parent then return end
-            tween(IntroTitle, 0.8, {TextTransparency = 1}, Enum.EasingStyle.Sine)
-            tween(IntroBackground, 0.8, {BackgroundTransparency = 1}, Enum.EasingStyle.Sine)
+            local reveal = smooth((t - 1.5) / 1.3)
+            local settle = smooth((t - 1.8) / 1.5)
+            local offset = (1 - settle) * 9 * unit
+            local lift = (1 - settle) * 4 * unit
+            TextClip.Size = UDim2.new(0, textWidth * reveal, 0, titleHeight)
+            GhostCyan.Position = UDim2.new(0, -offset, 0, 0)
+            GhostBlue.Position = UDim2.new(0, offset, 0, 0)
+            GhostUp.Position = UDim2.new(0, 0, 0, -lift)
+            GhostDown.Position = UDim2.new(0, 0, 0, lift)
+            GhostCyan.TextTransparency = 1 - fade * 0.65 * (1 - settle)
+            GhostBlue.TextTransparency = 1 - fade * 0.65 * (1 - settle)
+            GhostUp.TextTransparency = 1 - fade * 0.3 * (1 - settle)
+            GhostDown.TextTransparency = 1 - fade * 0.3 * (1 - settle)
+            IntroTitle.TextTransparency = 1 - fade * (0.15 + 0.85 * settle)
+            EdgeGlow.BackgroundTransparency = 1 - fade * 0.7 * (1 - settle) * (reveal > 0 and 1 or 0)
         end)
 
         task.delay(5, function()
@@ -869,6 +954,7 @@ function NemoZLibrary:CreateWindow(config)
 
     local function styleHeaderButton(button)
         bindBg(button, "BackgroundColor3", -0.1)
+        attachPressFx(button, nil, 1.04, 0.94)
         button.MouseEnter:Connect(function()
             tween(button, 0.15, {BackgroundColor3 = Theme.Primary})
         end)
@@ -1048,7 +1134,7 @@ function NemoZLibrary:CreateWindow(config)
             local function apply(color)
                 Theme[key] = color
                 setLabels(color)
-                fireTheme()
+                requestTheme()
                 scheduleSave()
             end
 
@@ -1338,6 +1424,7 @@ function NemoZLibrary:CreateWindow(config)
             AutoButtonColor = false
         })
         round(tabBtn, 8)
+        attachPressFx(tabBtn, nil, 1.03, 0.95)
 
         local icon = new("ImageLabel", tabBtn, {
             Size = UDim2.new(0, 16, 0, 16),
