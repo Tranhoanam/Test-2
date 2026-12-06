@@ -229,7 +229,7 @@ function NemoZLibrary:CreateWindow(config)
         end)
     end
 
-    local function loadConfig()
+    local function loadConfig(forceHistory)
         local ok, data = pcall(function()
             if isfile and isfile(CONFIG_FILE) then
                 return HttpService:JSONDecode(readfile(CONFIG_FILE))
@@ -243,7 +243,7 @@ function NemoZLibrary:CreateWindow(config)
             if type(data.Background) == "table" and #data.Background == 3 then
                 Theme.Background = fromRGBTable(data.Background)
             end
-            if not historyLoaded then
+            if not historyLoaded or forceHistory then
                 historyLoaded = true
                 SaveHistoryEnabled = data.SaveHistory == true
                 if SaveHistoryEnabled then
@@ -258,7 +258,7 @@ function NemoZLibrary:CreateWindow(config)
         end
         return false
     end
-
+    
     local saveToken = 0
     local function scheduleSave()
         saveToken = saveToken + 1
@@ -353,10 +353,10 @@ function NemoZLibrary:CreateWindow(config)
 
         local initialPos = spec.Position
         if not initialPos then
-            local count = #floatingGui:GetChildren()
+            local count = #floatGui:GetChildren()
             initialPos = UDim2.fromOffset(110 + (count % 8) * 14, 160 + (count % 8) * 14)
         end
-
+        
         local measuredWidth = 0
         pcall(function()
             measuredWidth = TextService:GetTextSize(labelText, 12, Enum.Font.GothamMedium, Vector2.new(150, 34)).X
@@ -459,9 +459,22 @@ function NemoZLibrary:CreateWindow(config)
                     if ratio >= 1 then
                         deleting = false
                         floatDragging = false
-                        if elementId and SavedFloatingButtons[elementId] then
-                            SavedFloatingButtons[elementId] = nil
-                            scheduleSave()
+                        if elementId then
+                            if SavedFloatingButtons[elementId] then
+                                SavedFloatingButtons[elementId] = nil
+                                scheduleSave()
+                            end
+                            local regList = FloatingButtonRegistry[elementId]
+                            if regList then
+                                for i = #regList, 1, -1 do
+                                    if regList[i] and regList[i].Button == floatBtn then
+                                        table.remove(regList, i)
+                                    end
+                                end
+                                if #regList == 0 then
+                                    FloatingButtonRegistry[elementId] = nil
+                                end
+                            end
                         end
                         floatBtn:Destroy()
                         break
@@ -1353,7 +1366,8 @@ function NemoZLibrary:CreateWindow(config)
             mainStartPos = MainWindow.Position
         end
     end)
-    UserInputService.InputChanged:Connect(function(input)
+    trackConnection(UserInputService.InputChanged:Connect(function(input)
+        if isSessionStale() then return end
         if mainDragging and isMove(input) then
             local delta = input.Position - mainDragStart
             MainWindow.Position = UDim2.new(
@@ -1361,7 +1375,7 @@ function NemoZLibrary:CreateWindow(config)
                 mainStartPos.Y.Scale, mainStartPos.Y.Offset + delta.Y
             )
         end
-    end)
+    end))
     Header.InputEnded:Connect(function(input)
         if isPointer(input) then
             mainDragging = false
@@ -2489,30 +2503,42 @@ function NemoZLibrary:CreateWindow(config)
         end
     end
 
-    MiniDragButton.InputBegan:Connect(function(input)
+    local function beginMiniDrag(input)
         if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
             dragging = true
             dragStart = input.Position
             startPos = MiniMainFrame.Position
         end
-    end)
-    UserInputService.InputChanged:Connect(function(input)
-        if input == dragInput or (dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch)) then
-            dragInput = input
-            if dragging then updateMini(input) end
+    end
+    MiniMainFrame.InputBegan:Connect(beginMiniDrag)
+    MiniDragButton.InputBegan:Connect(beginMiniDrag)
+    trackConnection(UserInputService.InputChanged:Connect(function(input)
+        if isSessionStale() then return end
+        if mainDragging and isMove(input) then
+            local delta = input.Position - mainDragStart
+            MainWindow.Position = UDim2.new(
+                mainStartPos.X.Scale, mainStartPos.X.Offset + delta.X,
+                mainStartPos.Y.Scale, mainStartPos.Y.Offset + delta.Y
+            )
         end
-    end)
-    UserInputService.InputEnded:Connect(function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+            dragInput = input
+            updateMini(input)
+        end
+    end))
+    
+    trackConnection(UserInputService.InputEnded:Connect(function(input)
+        if isSessionStale() then return end
         if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
             dragging = false
         end
-    end)
+    end))
 
     Close.MouseButton1Click:Connect(function()
         MainWindow.Visible = false
         MiniMainFrame.Visible = true
     end)
-
+    
     MiniOpenButton.MouseButton1Click:Connect(function()
         MainWindow.Visible = true
         MiniMainFrame.Visible = false
@@ -2659,12 +2685,12 @@ function NemoZLibrary:CreateWindow(config)
     end
 
     function Window:LoadSettings()
-        if loadConfig() then
+        if loadConfig(true) then
             fireTheme()
             refreshHome()
         end
     end
-
+    
     function Window:SetTheme(primary, background)
         if primary then Theme.Primary = primary end
         if background then Theme.Background = background end
