@@ -2120,9 +2120,59 @@ function NemoZLibrary:CreateWindow(config)
         end
 
         function TabData:CreateDropdownTarget(dropName, options, callback, forceHome)
-            return buildDropdown(dropName, options, callback, true, forceHome)
-        end
+            local homeFlag = resolveHome(forceHome)
+            local elementId = makeElementId("DropdownTarget", dropName)
+            local container = buildDropdown(dropName, options, callback, true, forceHome)
 
+            if not homeFlag and container then
+                local holder = container.Parent
+                local topBar = container:FindFirstChildOfClass("TextButton")
+                local expandedHeight = 45 + math.min(#options * 35, 140) + 6
+
+                local function isCurrentlyExpanded()
+                    return holder and holder.Size.Y.Offset > 50 or false
+                end
+
+                local function triggerDropdownFloat()
+                    local nextExpanded = not isCurrentlyExpanded()
+                    if holder then
+                        tween(holder, 0.25, {Size = UDim2.new(0.9, 0, 0, nextExpanded and expandedHeight or 45)})
+                    end
+                    if topBar then
+                        local dropIcon = topBar:FindFirstChildOfClass("ImageLabel")
+                        if dropIcon then
+                            tween(dropIcon, 0.25, {Rotation = nextExpanded and 180 or 0})
+                        end
+                    end
+                    refreshFloatingButtonsForElement(elementId)
+                end
+
+                local entry = {
+                    Type = "DropdownTarget",
+                    Label = dropName,
+                    OnTrigger = triggerDropdownFloat,
+                    GetActiveState = isCurrentlyExpanded
+                }
+
+                local wasHold = attachFiveSecondHoldToCreateFloat(topBar, dropName, homeFlag, function()
+                    createFloatingFromEntry(elementId, entry)
+                end)
+
+                if topBar then
+                    topBar.MouseButton1Click:Connect(function()
+                        if wasHold() then return end
+                        task.defer(function()
+                            refreshFloatingButtonsForElement(elementId)
+                        end)
+                    end)
+                end
+
+                registerFloatingSource(elementId, entry)
+            end
+
+            return container
+        end
+        
         function TabData:CreateSlider(sliderName, min, max, callback, forceHome)
             local homeFlag = resolveHome(forceHome)
             local elementId = makeElementId("Slider", sliderName)
@@ -2291,7 +2341,34 @@ function NemoZLibrary:CreateWindow(config)
             end)
 
             if not homeFlag then
+                local function triggerTextBoxFloat()
+                    if inputBox and inputBox.Parent then
+                        pcall(function() inputBox:CaptureFocus() end)
+                    end
+                    if callback then
+                        pcall(function() callback(inputBox.Text, false) end)
+                    end
+                end
+
+                local entry = {
+                    Type = "TextBox",
+                    Label = boxName,
+                    OnTrigger = triggerTextBoxFloat,
+                    GetActiveState = function() return inputBox.Text ~= "" end
+                }
+
+                local wasHold = attachFiveSecondHoldToCreateFloat(container, boxName, homeFlag, function()
+                    createFloatingFromEntry(elementId, entry)
+                end)
+
+                inputBox.Focused:Connect(function()
+                    if wasHold() then
+                        pcall(function() inputBox:ReleaseFocus() end)
+                    end
+                end)
+
                 ElementSnapshots[elementId] = function() return inputBox.Text end
+                registerFloatingSource(elementId, entry)
             end
             applySavedElementState(elementId, homeFlag, function(saved)
                 if type(saved) == "string" then
@@ -2304,7 +2381,7 @@ function NemoZLibrary:CreateWindow(config)
 
             return container
         end
-
+        
         function TabData:CreateParagraph(paragraphTitle, content, forceHome)
             content = tostring(content or "")
             local textBounds = TextService:GetTextSize(content, 13, Enum.Font.Gotham, Vector2.new(300, 10000))
