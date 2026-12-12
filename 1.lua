@@ -116,9 +116,6 @@ local MAX_CAMERA_DISTANCE = 28.0
 local cameraTargetOffset = Vector3.new(0, 0.4, 0)
 local rng = Random.new()
 local lastEmoteId = nil
-local descriptionCache = {}
-local cameraDirty = true
-local buildToken = 0
 
 local targetUserId = nil
 local targetDisplayName = nil
@@ -133,8 +130,8 @@ local targetRollDeg = 0
 local MIN_ANGLE_DEG = 5
 local MAX_ANGLE_DEG = 15
 
-local activeTouches = {}
-local activeTouchCount = 0
+-- Quản lý đa chạm (multi-touch) trên điện thoại: 1 ngón kéo/bấm, 2+ ngón chụm/mở để zoom hoặc xoay
+local activeTouches = {} -- [InputObject] = Vector2
 local primaryTouchInput = nil
 local isDraggingUI = false
 local hasMovedDuringDrag = false
@@ -146,6 +143,14 @@ local pinchStartDist = nil
 local pinchStartCamDist = nil
 local pinchStartAngleRad = nil
 local pinchStartRollDeg = nil
+
+local function countActiveTouches()
+	local n = 0
+	for _ in pairs(activeTouches) do
+		n += 1
+	end
+	return n
+end
 
 local function getTwoTouchMetrics()
 	local firstPos, secondPos = nil, nil
@@ -195,11 +200,19 @@ local R6_EMOTE_IDS = {
 	"rbxassetid://129423030",
 }
 
+local function enforceTopLayer()
+	if screenGui and screenGui.Parent then
+		screenGui.DisplayOrder = MAX_DISPLAY_ORDER
+		viewport.ZIndex = 100
+		dragHitbox.ZIndex = 105
+	end
+end
+
 local function getRigType(rigModel, humanoid)
 	if humanoid and humanoid.RigType == Enum.HumanoidRigType.R6 then
 		return Enum.HumanoidRigType.R6
 	end
-	if rigModel and rigModel:FindFirstChild("Torso") and not rigModel:FindFirstChild("UpperTorso") then
+	if rigModel:FindFirstChild("Torso") and not rigModel:FindFirstChild("UpperTorso") then
 		return Enum.HumanoidRigType.R6
 	end
 	return Enum.HumanoidRigType.R15
@@ -207,9 +220,14 @@ end
 
 local function stopDanceAnimation()
 	if currentTrack then
-		currentTrack:Stop(0.12)
+		currentTrack:Stop(0.15)
 		currentTrack:Destroy()
 		currentTrack = nil
+	end
+	if clonedHumanoid then
+		for _, track in ipairs(clonedHumanoid:GetPlayingAnimationTracks()) do
+			track:Stop(0.15)
+		end
 	end
 end
 
@@ -251,6 +269,7 @@ local function pickRandomEmoteId(emoteList)
 
 	local chosen = emoteList[rng:NextInteger(1, #emoteList)]
 	if chosen == lastEmoteId then
+		local altIndex = rng:NextInteger(1, #emoteList - 1)
 		local filtered = {}
 		for _, id in ipairs(emoteList) do
 			if id ~= lastEmoteId then
@@ -258,7 +277,7 @@ local function pickRandomEmoteId(emoteList)
 			end
 		end
 		if #filtered > 0 then
-			chosen = filtered[rng:NextInteger(1, #filtered)]
+			chosen = filtered[math.clamp(altIndex, 1, #filtered)]
 		end
 	end
 
@@ -272,6 +291,19 @@ local function playRandomEmote(rigModel, humanoid, sourceChar)
 	end
 
 	stopDanceAnimation()
+
+	for _, part in ipairs(rigModel:GetDescendants()) do
+		if part:IsA("BasePart") then
+			part.Anchored = false
+			part.CanCollide = false
+			part.Massless = true
+		end
+	end
+
+	local root = rigModel:FindFirstChild("HumanoidRootPart")
+	if root and root:IsA("BasePart") then
+		root.Anchored = true
+	end
 
 	local animator = humanoid:FindFirstChildOfClass("Animator")
 	if not animator then
@@ -296,7 +328,7 @@ local function playRandomEmote(rigModel, humanoid, sourceChar)
 	if ok and track then
 		track.Looped = true
 		track.Priority = Enum.AnimationPriority.Action
-		track:Play(0.12)
+		track:Play(0.15)
 		currentTrack = track
 	end
 end
@@ -353,15 +385,9 @@ local function sanitizeRigClone(rigModel)
 		then
 			desc:Destroy()
 		elseif desc:IsA("BasePart") then
-			desc.Anchored = false
 			desc.CanCollide = false
 			desc.Massless = true
 		end
-	end
-
-	local root = rigModel:FindFirstChild("HumanoidRootPart")
-	if root and root:IsA("BasePart") then
-		root.Anchored = true
 	end
 
 	local hum = rigModel:FindFirstChildOfClass("Humanoid")
@@ -371,114 +397,60 @@ local function sanitizeRigClone(rigModel)
 	end
 end
 
-local function getCachedDescription(activeUserId)
-	if descriptionCache[activeUserId] then
-		return true, descriptionCache[activeUserId]
-	end
-	local descOk, desc = pcall(function()
-		return Players:GetHumanoidDescriptionFromUserId(activeUserId)
-	end)
-	if descOk and desc then
-		descriptionCache[activeUserId] = desc
-		return true, desc
-	end
-	return false, nil
-end
-
-local function createRigFromUserIdAndRigType(activeUserId, targetRigType, targetPlayer)
-	local chosenRig = targetRigType or Enum.HumanoidRigType.R15
-
-	-- Thử tạo trực tiếp bằng CreateHumanoidModelFromUserId nếu có
-	if typeof(Players.CreateHumanoidModelFromUserId) == "function" then
-		local directOk, directRig = pcall(function()
-			return Players:CreateHumanoidModelFromUserId(activeUserId, chosenRig)
-		end)
-		if directOk and directRig then
-			return directRig
-		end
-	end
-
-	-- Thử dùng HumanoidDescription (có cache)
-	local descOk, desc = getCachedDescription(activeUserId)
-	if descOk and desc then
-		local rigOk, createdRig = pcall(function()
-			return Players:CreateHumanoidModelFromDescription(desc, chosenRig)
-		end)
-		if rigOk and createdRig then
-			return createdRig
-		end
-	end
-
-	-- Dự phòng clone Character hiện có nếu cùng kiểu rig hoặc không ép rig
-	if targetPlayer and targetPlayer.Character then
-		local srcHum = targetPlayer.Character:FindFirstChildOfClass("Humanoid")
-		local srcRig = getRigType(targetPlayer.Character, srcHum)
-		if not targetRigType or targetRigType == srcRig then
-			targetPlayer.Character.Archivable = true
-			local okClone, cloned = pcall(function()
-				return targetPlayer.Character:Clone()
-			end)
-			targetPlayer.Character.Archivable = false
-			if okClone and cloned then
-				return cloned
-			end
-		end
-	end
-
-	return nil
-end
-
 local function buildCharacterModel(userId, fallbackName, forcedRigType)
-	buildToken += 1
-	local myToken = buildToken
-
-	local rigToUse = nil
-	local animSourceChar = player.Character
-	local activeUserId = userId or player.UserId
-	local targetPlayer = userId and Players:GetPlayerByUserId(userId) or player
-
-	if targetPlayer and targetPlayer.Character then
-		animSourceChar = targetPlayer.Character
-	end
-
-	if not userId and not forcedRigType and player.Character then
-		local sourceChar = player.Character
-		local rootPart = sourceChar:FindFirstChild("HumanoidRootPart")
-			or sourceChar:FindFirstChild("Torso")
-			or sourceChar:FindFirstChild("UpperTorso")
-		if rootPart then
-			sourceChar.Archivable = true
-			local okClone, cloned = pcall(function()
-				return sourceChar:Clone()
-			end)
-			sourceChar.Archivable = false
-			if okClone and cloned then
-				rigToUse = cloned
-			end
-		end
-	end
-
-	if not rigToUse then
-		rigToUse = createRigFromUserIdAndRigType(activeUserId, forcedRigType, targetPlayer)
-	end
-
-	if myToken ~= buildToken then
-		if rigToUse then
-			rigToUse:Destroy()
-		end
-		return
-	end
-
-	if not rigToUse then
-		return
-	end
-
 	if clonedModel then
 		clonedModel:Destroy()
 		clonedModel = nil
 		clonedHumanoid = nil
 	end
 	currentTrack = nil
+
+	local rigToUse = nil
+	local animSourceChar = player.Character
+	local activeUserId = userId or player.UserId
+
+	local descOk, desc = pcall(function()
+		return Players:GetHumanoidDescriptionFromUserId(activeUserId)
+	end)
+
+	local targetPlayer = userId and Players:GetPlayerByUserId(userId) or player
+	if targetPlayer and targetPlayer.Character then
+		animSourceChar = targetPlayer.Character
+	end
+
+	if forcedRigType and descOk and desc then
+		local rigOk, createdRig = pcall(function()
+			return Players:CreateHumanoidModelFromDescription(desc, forcedRigType)
+		end)
+		if rigOk and createdRig then
+			rigToUse = createdRig
+		end
+	end
+
+	if not rigToUse then
+		if targetPlayer and targetPlayer.Character then
+			local srcHum = targetPlayer.Character:FindFirstChildOfClass("Humanoid")
+			local srcRig = getRigType(targetPlayer.Character, srcHum)
+			if not forcedRigType or forcedRigType == srcRig then
+				targetPlayer.Character.Archivable = true
+				rigToUse = targetPlayer.Character:Clone()
+				targetPlayer.Character.Archivable = false
+			end
+		end
+	end
+
+	if not rigToUse and descOk and desc then
+		local rigOk, createdRig = pcall(function()
+			return Players:CreateHumanoidModelFromDescription(desc, forcedRigType or Enum.HumanoidRigType.R15)
+		end)
+		if rigOk and createdRig then
+			rigToUse = createdRig
+		end
+	end
+
+	if not rigToUse then
+		return
+	end
 
 	rigToUse.Name = fallbackName or "FloatingSkin3D"
 	sanitizeRigClone(rigToUse)
@@ -495,14 +467,10 @@ local function buildCharacterModel(userId, fallbackName, forcedRigType)
 
 	local fovRad = math.rad(vpCamera.FieldOfView)
 	local halfTan = math.tan(fovRad * 0.5)
-	local safeX = math.max(extSize.X, 1)
-	local safeY = math.max(extSize.Y, 2)
-	local safeZ = math.max(extSize.Z, 1)
-	local requiredDistY = (safeY * 0.78) / halfTan
-	local requiredDistX = (safeX * 0.78) / (halfTan * (270 / 320))
-	cameraDistance = math.clamp(math.max(requiredDistY, requiredDistX, safeZ * 1.6) + 2.8, 9.5, 28)
+	local requiredDistY = (extSize.Y * 0.78) / halfTan
+	local requiredDistX = (extSize.X * 0.78) / (halfTan * (270 / 320))
+	cameraDistance = math.clamp(math.max(requiredDistY, requiredDistX, extSize.Z * 1.6) + 2.8, 9.5, 28)
 
-	cameraDirty = true
 	updateCamera()
 	if isDancingActive then
 		playRandomEmote(rigToUse, hum, animSourceChar)
@@ -545,27 +513,12 @@ local function parseRigToken(token)
 	return nil
 end
 
-local lastProcessedCmd = ""
-local lastProcessedClock = 0
-
 local function handleChatCommand(messageText)
 	if typeof(messageText) ~= "string" then
 		return
 	end
 
 	local trimmedMsg = string.match(messageText, "^%s*(.-)%s*$") or ""
-	if trimmedMsg == "" then
-		return
-	end
-
-	-- Chống xử lý trùng khi cả TextChatService và Chatted cùng bắn trong thời gian rất ngắn
-	local now = os.clock()
-	if trimmedMsg == lastProcessedCmd and (now - lastProcessedClock) < 0.15 then
-		return
-	end
-	lastProcessedCmd = trimmedMsg
-	lastProcessedClock = now
-
 	local lowerMsg = string.lower(trimmedMsg)
 
 	local standaloneRig = string.match(lowerMsg, "^/e%s+(r6)%s*$")
@@ -586,8 +539,7 @@ local function handleChatCommand(messageText)
 		return
 	end
 
-	-- Giữ nguyên chữ hoa/thường của username trong restArg, chỉ khớp suffix rig không phân biệt hoa/thường
-	local restArg = string.match(trimmedMsg, "^/[eE]%s+[pP][lL][aA][yY][eE][rR]%s+(.+)$")
+	local restArg = string.match(trimmedMsg, "^/e%s+player%s+(.+)$")
 	if not restArg then
 		return
 	end
@@ -595,9 +547,9 @@ local function handleChatCommand(messageText)
 	local usernamePart = restArg
 	local rigPart = nil
 
-	local maybeUser, maybeRig = string.match(restArg, "^(.-)%s+([rR]6)%s*$")
+	local maybeUser, maybeRig = string.match(restArg, "^(.-)%s+(r6)%s*$")
 		or string.match(restArg, "^(.-)%s+(6)%s*$")
-		or string.match(restArg, "^(.-)%s+([rR]15)%s*$")
+		or string.match(restArg, "^(.-)%s+(r15)%s*$")
 		or string.match(restArg, "^(.-)%s+(15)%s*$")
 
 	if maybeUser and maybeRig then
@@ -615,9 +567,8 @@ local function handleChatCommand(messageText)
 	if lowerUser == "me" or lowerUser == "self" or lowerUser == "reset" then
 		targetUserId = nil
 		targetDisplayName = nil
-		preferredRigType = nil
 		task.spawn(function()
-			buildCharacterModel(nil, "FloatingSkin3D", nil)
+			buildCharacterModel(nil, "FloatingSkin3D", preferredRigType)
 		end)
 		return
 	end
@@ -632,25 +583,17 @@ local function handleChatCommand(messageText)
 	end)
 end
 
-pcall(function()
+if TextChatService.ChatVersion == Enum.ChatVersion.TextChatService then
 	TextChatService.SendingMessage:Connect(function(textChatMessage)
 		if textChatMessage and textChatMessage.Text then
 			handleChatCommand(textChatMessage.Text)
 		end
 	end)
-end)
-
-pcall(function()
-	TextChatService.MessageReceived:Connect(function(textChatMessage)
-		if textChatMessage and textChatMessage.TextSource and textChatMessage.TextSource.UserId == player.UserId then
-			handleChatCommand(textChatMessage.Text)
-		end
+else
+	local okLegacy, legacyEvents = pcall(function()
+		return game:GetService("ReplicatedStorage"):WaitForChild("DefaultChatSystemChatEvents", 3)
 	end)
-end)
-
-pcall(function()
-	local legacyEvents = game:GetService("ReplicatedStorage"):FindFirstChild("DefaultChatSystemChatEvents")
-	if legacyEvents then
+	if okLegacy and legacyEvents then
 		local sayMsg = legacyEvents:FindFirstChild("SayMessageRequest")
 		if sayMsg and sayMsg:IsA("RemoteEvent") then
 			sayMsg.OnClientEvent:Connect(function(plr, msg)
@@ -660,28 +603,32 @@ pcall(function()
 			end)
 		end
 	end
-end)
+end
 
 player.Chatted:Connect(function(msg)
 	handleChatCommand(msg)
 end)
 
 local function syncMultiTouchState()
-	if activeTouchCount >= 2 then
+	local touchCount = countActiveTouches()
+	if touchCount >= 2 then
+		-- Khi có từ 2 ngón trở lên: hủy coi là tap emote và bật chế độ chụm/mở zoom + xoay
 		hasMovedDuringDrag = true
 		local dist, ang = getTwoTouchMetrics()
-		if dist and ang and not pinchStartDist then
-			pinchStartDist = dist
-			pinchStartCamDist = cameraDistance
-			pinchStartAngleRad = ang
-			pinchStartRollDeg = targetRollDeg
+		if dist and ang then
+			if not pinchStartDist then
+				pinchStartDist = dist
+				pinchStartCamDist = cameraDistance
+				pinchStartAngleRad = ang
+				pinchStartRollDeg = targetRollDeg
+			end
 		end
 	else
 		pinchStartDist = nil
 		pinchStartCamDist = nil
 		pinchStartAngleRad = nil
 		pinchStartRollDeg = nil
-		if activeTouchCount == 1 and not primaryTouchInput then
+		if touchCount == 1 and not primaryTouchInput then
 			pickPrimaryTouch()
 		end
 	end
@@ -691,12 +638,8 @@ dragHitbox.InputBegan:Connect(function(input)
 	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
 		local pos = Vector2.new(input.Position.X, input.Position.Y)
 		isDraggingUI = true
-		cameraDirty = true
 
 		if input.UserInputType == Enum.UserInputType.Touch then
-			if not activeTouches[input] then
-				activeTouchCount += 1
-			end
 			activeTouches[input] = pos
 			if not primaryTouchInput then
 				primaryTouchInput = input
@@ -720,13 +663,11 @@ UserInputService.InputChanged:Connect(function(input)
 
 	local pos = Vector2.new(input.Position.X, input.Position.Y)
 
-	if input.UserInputType == Enum.UserInputType.Touch then
-		if not activeTouches[input] then
-			return
-		end
+	if input.UserInputType == Enum.UserInputType.Touch and activeTouches[input] then
 		activeTouches[input] = pos
+		local touchCount = countActiveTouches()
 
-		if activeTouchCount >= 2 then
+		if touchCount >= 2 then
 			hasMovedDuringDrag = true
 			local dist, ang = getTwoTouchMetrics()
 			if dist and ang and pinchStartDist and pinchStartDist > 4 then
@@ -734,7 +675,6 @@ UserInputService.InputChanged:Connect(function(input)
 				cameraDistance = math.clamp(pinchStartCamDist * scaleFactor, MIN_CAMERA_DISTANCE, MAX_CAMERA_DISTANCE)
 				local deltaAngleDeg = math.deg(ang - pinchStartAngleRad)
 				targetRollDeg = math.clamp((pinchStartRollDeg or 0) + deltaAngleDeg, -MAX_ANGLE_DEG, MAX_ANGLE_DEG)
-				cameraDirty = true
 			end
 			return
 		end
@@ -747,12 +687,12 @@ UserInputService.InputChanged:Connect(function(input)
 	end
 
 	local delta = pos - dragStartPos
+	if delta.Magnitude >= CLICK_THRESHOLD_PX then
+		hasMovedDuringDrag = true
+	end
+
 	if not hasMovedDuringDrag then
-		if delta.Magnitude >= CLICK_THRESHOLD_PX then
-			hasMovedDuringDrag = true
-		else
-			return
-		end
+		return
 	end
 
 	viewport.Position = UDim2.new(
@@ -793,20 +733,18 @@ UserInputService.InputChanged:Connect(function(input)
 	else
 		targetRollDeg = 0
 	end
-
-	cameraDirty = true
 end)
 
 UserInputService.InputEnded:Connect(function(input)
 	if input.UserInputType == Enum.UserInputType.Touch then
 		if activeTouches[input] then
 			activeTouches[input] = nil
-			activeTouchCount = math.max(0, activeTouchCount - 1)
 		end
 
 		if input == primaryTouchInput then
 			primaryTouchInput = nil
-			if activeTouchCount > 0 then
+			local remaining = countActiveTouches()
+			if remaining > 0 then
 				pickPrimaryTouch()
 				syncMultiTouchState()
 				return
@@ -823,7 +761,6 @@ UserInputService.InputEnded:Connect(function(input)
 			targetYawDeg = 0
 			targetPitchDeg = 0
 			targetRollDeg = 0
-			cameraDirty = true
 
 			if wasClick then
 				toggleDanceState()
@@ -837,7 +774,6 @@ UserInputService.InputEnded:Connect(function(input)
 			targetYawDeg = 0
 			targetPitchDeg = 0
 			targetRollDeg = 0
-			cameraDirty = true
 
 			if wasClick then
 				toggleDanceState()
@@ -847,29 +783,12 @@ UserInputService.InputEnded:Connect(function(input)
 end)
 
 RunService.RenderStepped:Connect(function(dt)
-	if not cameraDirty then
-		return
-	end
-
+	enforceTopLayer()
 	local lerpSpeed = isDraggingUI and 14 or 10
 	local alpha = math.clamp(dt * lerpSpeed, 0, 1)
-
-	local diffYaw = targetYawDeg - currentYawDeg
-	local diffPitch = targetPitchDeg - currentPitchDeg
-	local diffRoll = targetRollDeg - currentRollDeg
-
-	if math.abs(diffYaw) <= 0.01 and math.abs(diffPitch) <= 0.01 and math.abs(diffRoll) <= 0.01 and not isDraggingUI then
-		currentYawDeg = targetYawDeg
-		currentPitchDeg = targetPitchDeg
-		currentRollDeg = targetRollDeg
-		updateCamera()
-		cameraDirty = false
-		return
-	end
-
-	currentYawDeg = currentYawDeg + diffYaw * alpha
-	currentPitchDeg = currentPitchDeg + diffPitch * alpha
-	currentRollDeg = currentRollDeg + diffRoll * alpha
+	currentYawDeg = currentYawDeg + (targetYawDeg - currentYawDeg) * alpha
+	currentPitchDeg = currentPitchDeg + (targetPitchDeg - currentPitchDeg) * alpha
+	currentRollDeg = currentRollDeg + (targetRollDeg - currentRollDeg) * alpha
 	updateCamera()
 end)
 
