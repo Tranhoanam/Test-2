@@ -8,51 +8,86 @@ local player = Players.LocalPlayer
 local playerGui = player:WaitForChild("PlayerGui")
 
 local GUI_NAME = "Pure3DSkinOverlay"
-local ACTIVE_FLAG_ATTR = "Pure3DSkinOverlayActive"
+local STATE_KEY = "__Pure3DSkinOverlayActiveState"
 local MAX_DISPLAY_ORDER = 2147483647
 
-local function getTopGuiParent()
+local function findExistingOverlay()
+	local containers = {}
 	if typeof(gethui) == "function" then
 		local ok, hui = pcall(gethui)
-		if ok and hui then
-			return hui
+		if ok and typeof(hui) == "Instance" then
+			table.insert(containers, hui)
 		end
 	end
-	local okCore, core = pcall(function()
-		return CoreGui
-	end)
-	if okCore and core then
-		return core
-	end
-	return playerGui
-end
+	table.insert(containers, CoreGui)
+	table.insert(containers, playerGui)
 
-local guiParent = getTopGuiParent()
-
-local function findExistingOverlay()
-	for _, parentContainer in ipairs({ guiParent, CoreGui, playerGui }) do
-		local okFind, existing = pcall(function()
-			return parentContainer and parentContainer:FindFirstChild(GUI_NAME)
+	for _, container in ipairs(containers) do
+		local ok, found = pcall(function()
+			return container and container:FindFirstChild(GUI_NAME)
 		end)
-		if okFind and existing then
-			return existing
+		if ok and found then
+			return found
 		end
 	end
 	return nil
 end
 
-local existingOverlay = findExistingOverlay()
-local wasAlreadyActive = (player:GetAttribute(ACTIVE_FLAG_ATTR) == true) or (existingOverlay ~= nil)
-
-if wasAlreadyActive then
-	player:SetAttribute(ACTIVE_FLAG_ATTR, false)
-	if existingOverlay then
-		existingOverlay:Destroy()
+local function destroyExistingOverlay()
+	local containers = {}
+	if typeof(gethui) == "function" then
+		local ok, hui = pcall(gethui)
+		if ok and typeof(hui) == "Instance" then
+			table.insert(containers, hui)
+		end
 	end
+	table.insert(containers, CoreGui)
+	table.insert(containers, playerGui)
+
+	for _, container in ipairs(containers) do
+		local ok, existing = pcall(function()
+			return container and container:FindFirstChild(GUI_NAME)
+		end)
+		if ok and existing then
+			pcall(function()
+				existing:Destroy()
+			end)
+		end
+	end
+end
+
+-- Nếu đã tồn tại overlay (hoặc cờ đang bật), bấm tải/chạy thêm 1 lần nữa sẽ xóa sạch và thoát
+local existingGui = findExistingOverlay()
+if existingGui or shared[STATE_KEY] == true then
+	local prevCleanup = shared[STATE_KEY .. "_Cleanup"]
+	if typeof(prevCleanup) == "function" then
+		pcall(prevCleanup)
+	end
+	destroyExistingOverlay()
+	shared[STATE_KEY] = false
+	shared[STATE_KEY .. "_Cleanup"] = nil
 	return
 end
 
-player:SetAttribute(ACTIVE_FLAG_ATTR, true)
+shared[STATE_KEY] = true
+
+local function getTopGuiParent()
+	if typeof(gethui) == "function" then
+		local ok, hui = pcall(gethui)
+		if ok and typeof(hui) == "Instance" then
+			return hui
+		end
+	end
+
+	local okCore = pcall(function()
+		return CoreGui:GetChildren()
+	end)
+	if okCore then
+		return CoreGui
+	end
+
+	return playerGui
+end
 
 local screenGui = Instance.new("ScreenGui")
 screenGui.Name = GUI_NAME
@@ -61,16 +96,13 @@ screenGui.IgnoreGuiInset = true
 screenGui.DisplayOrder = MAX_DISPLAY_ORDER
 screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 
-local parentOk = pcall(function()
+local guiParent = getTopGuiParent()
+local attachedOk = pcall(function()
 	screenGui.Parent = guiParent
 end)
-if not parentOk or not screenGui.Parent then
+if not attachedOk or not screenGui.Parent then
 	screenGui.Parent = playerGui
 end
-
-screenGui.Destroying:Connect(function()
-	player:SetAttribute(ACTIVE_FLAG_ATTR, false)
-end)
 
 local viewport = Instance.new("ViewportFrame")
 viewport.Name = "SkinOnlyViewport"
@@ -79,7 +111,7 @@ viewport.Position = UDim2.new(1, -290, 0.72, -160)
 viewport.BackgroundTransparency = 1
 viewport.BorderSizePixel = 0
 viewport.Active = false
-viewport.ZIndex = 100
+viewport.ZIndex = 1000
 viewport.Ambient = Color3.fromRGB(220, 228, 240)
 viewport.LightColor = Color3.fromRGB(255, 255, 255)
 viewport.LightDirection = Vector3.new(-1, -1, -1)
@@ -95,7 +127,7 @@ dragHitbox.BorderSizePixel = 0
 dragHitbox.Text = ""
 dragHitbox.AutoButtonColor = false
 dragHitbox.Active = true
-dragHitbox.ZIndex = 105
+dragHitbox.ZIndex = 1001
 dragHitbox.Parent = viewport
 
 local worldModel = Instance.new("WorldModel")
@@ -111,8 +143,6 @@ local clonedHumanoid = nil
 local currentTrack = nil
 local isDancingActive = true
 local cameraDistance = 13.0
-local MIN_CAMERA_DISTANCE = 6.5
-local MAX_CAMERA_DISTANCE = 28.0
 local cameraTargetOffset = Vector3.new(0, 0.4, 0)
 local rng = Random.new()
 local lastEmoteId = nil
@@ -130,54 +160,21 @@ local targetRollDeg = 0
 local MIN_ANGLE_DEG = 5
 local MAX_ANGLE_DEG = 15
 
--- Quản lý đa chạm (multi-touch) trên điện thoại: 1 ngón kéo/bấm, 2+ ngón chụm/mở để zoom hoặc xoay
-local activeTouches = {} -- [InputObject] = Vector2
-local primaryTouchInput = nil
+-- Theo dõi đúng 1 InputObject đang kéo để tránh giật khi chạm nhiều ngón tay trên điện thoại
+local activeDragInput = nil
 local isDraggingUI = false
 local hasMovedDuringDrag = false
 local dragStartPos = Vector2.zero
 local startGuiPos = UDim2.new()
-local CLICK_THRESHOLD_PX = 7
+local targetGuiPos = UDim2.new()
+local CLICK_THRESHOLD_PX = 5
 
-local pinchStartDist = nil
-local pinchStartCamDist = nil
-local pinchStartAngleRad = nil
-local pinchStartRollDeg = nil
+local connections = {}
+local isDestroyed = false
 
-local function countActiveTouches()
-	local n = 0
-	for _ in pairs(activeTouches) do
-		n += 1
-	end
-	return n
-end
-
-local function getTwoTouchMetrics()
-	local firstPos, secondPos = nil, nil
-	for _, pos in pairs(activeTouches) do
-		if not firstPos then
-			firstPos = pos
-		elseif not secondPos then
-			secondPos = pos
-			break
-		end
-	end
-	if not firstPos or not secondPos then
-		return nil, nil
-	end
-	local diff = secondPos - firstPos
-	return diff.Magnitude, math.atan2(diff.Y, diff.X)
-end
-
-local function pickPrimaryTouch()
-	for inp, pos in pairs(activeTouches) do
-		primaryTouchInput = inp
-		dragStartPos = pos
-		startGuiPos = viewport.Position
-		hasMovedDuringDrag = false
-		return
-	end
-	primaryTouchInput = nil
+local function trackConn(conn)
+	table.insert(connections, conn)
+	return conn
 end
 
 local R15_EMOTE_IDS = {
@@ -200,14 +197,6 @@ local R6_EMOTE_IDS = {
 	"rbxassetid://129423030",
 }
 
-local function enforceTopLayer()
-	if screenGui and screenGui.Parent then
-		screenGui.DisplayOrder = MAX_DISPLAY_ORDER
-		viewport.ZIndex = 100
-		dragHitbox.ZIndex = 105
-	end
-end
-
 local function getRigType(rigModel, humanoid)
 	if humanoid and humanoid.RigType == Enum.HumanoidRigType.R6 then
 		return Enum.HumanoidRigType.R6
@@ -220,13 +209,17 @@ end
 
 local function stopDanceAnimation()
 	if currentTrack then
-		currentTrack:Stop(0.15)
-		currentTrack:Destroy()
+		pcall(function()
+			currentTrack:Stop(0.15)
+			currentTrack:Destroy()
+		end)
 		currentTrack = nil
 	end
 	if clonedHumanoid then
 		for _, track in ipairs(clonedHumanoid:GetPlayingAnimationTracks()) do
-			track:Stop(0.15)
+			pcall(function()
+				track:Stop(0.15)
+			end)
 		end
 	end
 end
@@ -286,7 +279,7 @@ local function pickRandomEmoteId(emoteList)
 end
 
 local function playRandomEmote(rigModel, humanoid, sourceChar)
-	if not rigModel or not humanoid then
+	if isDestroyed or not rigModel or not humanoid then
 		return
 	end
 
@@ -325,7 +318,7 @@ local function playRandomEmote(rigModel, humanoid, sourceChar)
 		return animator:LoadAnimation(anim)
 	end)
 
-	if ok and track then
+	if ok and track and not isDestroyed then
 		track.Looped = true
 		track.Priority = Enum.AnimationPriority.Action
 		track:Play(0.15)
@@ -348,7 +341,7 @@ local function toggleDanceState()
 end
 
 local function updateCamera()
-	if not clonedModel then
+	if isDestroyed or not clonedModel then
 		return
 	end
 
@@ -398,6 +391,10 @@ local function sanitizeRigClone(rigModel)
 end
 
 local function buildCharacterModel(userId, fallbackName, forcedRigType)
+	if isDestroyed then
+		return
+	end
+
 	if clonedModel then
 		clonedModel:Destroy()
 		clonedModel = nil
@@ -448,7 +445,10 @@ local function buildCharacterModel(userId, fallbackName, forcedRigType)
 		end
 	end
 
-	if not rigToUse then
+	if isDestroyed or not rigToUse then
+		if rigToUse then
+			rigToUse:Destroy()
+		end
 		return
 	end
 
@@ -505,7 +505,7 @@ local function parseRigToken(token)
 		return nil
 	end
 	local lower = string.lower(token)
-	if lower == "r6" or lower == "6" then
+	if lower == "r6" then
 		return Enum.HumanoidRigType.R6
 	elseif lower == "r15" or lower == "15" then
 		return Enum.HumanoidRigType.R15
@@ -514,19 +514,16 @@ local function parseRigToken(token)
 end
 
 local function handleChatCommand(messageText)
-	if typeof(messageText) ~= "string" then
+	if isDestroyed or typeof(messageText) ~= "string" then
 		return
 	end
 
 	local trimmedMsg = string.match(messageText, "^%s*(.-)%s*$") or ""
 	local lowerMsg = string.lower(trimmedMsg)
 
-	local standaloneRig = string.match(lowerMsg, "^/e%s+(r6)%s*$")
-		or string.match(lowerMsg, "^/e%s+(6)%s*$")
-		or string.match(lowerMsg, "^/e%s+(r15)%s*$")
-		or string.match(lowerMsg, "^/e%s+(15)%s*$")
-		or string.match(lowerMsg, "^(r6)%s*$")
-		or string.match(lowerMsg, "^(r15)%s*$")
+	local standaloneRig = string.match(lowerMsg, "^/?e?%s*(r6)%s*$")
+		or string.match(lowerMsg, "^/?e?%s*(r15)%s*$")
+		or string.match(lowerMsg, "^/?e?%s*(15)%s*$")
 
 	if standaloneRig then
 		local newRig = parseRigToken(standaloneRig)
@@ -548,9 +545,12 @@ local function handleChatCommand(messageText)
 	local rigPart = nil
 
 	local maybeUser, maybeRig = string.match(restArg, "^(.-)%s+(r6)%s*$")
-		or string.match(restArg, "^(.-)%s+(6)%s*$")
-		or string.match(restArg, "^(.-)%s+(r15)%s*$")
-		or string.match(restArg, "^(.-)%s+(15)%s*$")
+	if not maybeUser then
+		maybeUser, maybeRig = string.match(restArg, "^(.-)%s+(r15)%s*$")
+	end
+	if not maybeUser then
+		maybeUser, maybeRig = string.match(restArg, "^(.-)%s+(15)%s*$")
+	end
 
 	if maybeUser and maybeRig then
 		usernamePart = maybeUser
@@ -575,7 +575,7 @@ local function handleChatCommand(messageText)
 
 	task.spawn(function()
 		local uid, resolvedName = resolveUserIdByUsername(cleanUser)
-		if uid then
+		if uid and not isDestroyed then
 			targetUserId = uid
 			targetDisplayName = resolvedName
 			buildCharacterModel(uid, "MorphedSkin_" .. tostring(uid), preferredRigType)
@@ -584,11 +584,11 @@ local function handleChatCommand(messageText)
 end
 
 if TextChatService.ChatVersion == Enum.ChatVersion.TextChatService then
-	TextChatService.SendingMessage:Connect(function(textChatMessage)
+	trackConn(TextChatService.SendingMessage:Connect(function(textChatMessage)
 		if textChatMessage and textChatMessage.Text then
 			handleChatCommand(textChatMessage.Text)
 		end
-	end)
+	end))
 else
 	local okLegacy, legacyEvents = pcall(function()
 		return game:GetService("ReplicatedStorage"):WaitForChild("DefaultChatSystemChatEvents", 3)
@@ -596,206 +596,177 @@ else
 	if okLegacy and legacyEvents then
 		local sayMsg = legacyEvents:FindFirstChild("SayMessageRequest")
 		if sayMsg and sayMsg:IsA("RemoteEvent") then
-			sayMsg.OnClientEvent:Connect(function(plr, msg)
+			trackConn(sayMsg.OnClientEvent:Connect(function(plr, msg)
 				if plr == player then
 					handleChatCommand(msg)
 				end
-			end)
+			end))
 		end
 	end
 end
 
-player.Chatted:Connect(function(msg)
+trackConn(player.Chatted:Connect(function(msg)
 	handleChatCommand(msg)
-end)
+end))
 
-local function syncMultiTouchState()
-	local touchCount = countActiveTouches()
-	if touchCount >= 2 then
-		-- Khi có từ 2 ngón trở lên: hủy coi là tap emote và bật chế độ chụm/mở zoom + xoay
-		hasMovedDuringDrag = true
-		local dist, ang = getTwoTouchMetrics()
-		if dist and ang then
-			if not pinchStartDist then
-				pinchStartDist = dist
-				pinchStartCamDist = cameraDistance
-				pinchStartAngleRad = ang
-				pinchStartRollDeg = targetRollDeg
-			end
-		end
-	else
-		pinchStartDist = nil
-		pinchStartCamDist = nil
-		pinchStartAngleRad = nil
-		pinchStartRollDeg = nil
-		if touchCount == 1 and not primaryTouchInput then
-			pickPrimaryTouch()
-		end
+trackConn(dragHitbox.InputBegan:Connect(function(input)
+	if isDestroyed then
+		return
 	end
-end
-
-dragHitbox.InputBegan:Connect(function(input)
 	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-		local pos = Vector2.new(input.Position.X, input.Position.Y)
+		-- Nếu đã có ngón tay kéo rồi thì bỏ qua ngón tay thứ 2+ để không bị giật
+		if activeDragInput ~= nil then
+			return
+		end
+		activeDragInput = input
 		isDraggingUI = true
-
-		if input.UserInputType == Enum.UserInputType.Touch then
-			activeTouches[input] = pos
-			if not primaryTouchInput then
-				primaryTouchInput = input
-				dragStartPos = pos
-				startGuiPos = viewport.Position
-				hasMovedDuringDrag = false
-			end
-			syncMultiTouchState()
-		else
-			dragStartPos = pos
-			startGuiPos = viewport.Position
-			hasMovedDuringDrag = false
-		end
+		hasMovedDuringDrag = false
+		dragStartPos = Vector2.new(input.Position.X, input.Position.Y)
+		startGuiPos = viewport.Position
+		targetGuiPos = viewport.Position
 	end
-end)
+end))
 
-UserInputService.InputChanged:Connect(function(input)
-	if not isDraggingUI then
+trackConn(UserInputService.InputChanged:Connect(function(input)
+	if isDestroyed or not isDraggingUI or input ~= activeDragInput then
 		return
 	end
+	if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+		local currentPos = Vector2.new(input.Position.X, input.Position.Y)
+		local delta = currentPos - dragStartPos
 
-	local pos = Vector2.new(input.Position.X, input.Position.Y)
-
-	if input.UserInputType == Enum.UserInputType.Touch and activeTouches[input] then
-		activeTouches[input] = pos
-		local touchCount = countActiveTouches()
-
-		if touchCount >= 2 then
+		if delta.Magnitude >= CLICK_THRESHOLD_PX then
 			hasMovedDuringDrag = true
-			local dist, ang = getTwoTouchMetrics()
-			if dist and ang and pinchStartDist and pinchStartDist > 4 then
-				local scaleFactor = pinchStartDist / dist
-				cameraDistance = math.clamp(pinchStartCamDist * scaleFactor, MIN_CAMERA_DISTANCE, MAX_CAMERA_DISTANCE)
-				local deltaAngleDeg = math.deg(ang - pinchStartAngleRad)
-				targetRollDeg = math.clamp((pinchStartRollDeg or 0) + deltaAngleDeg, -MAX_ANGLE_DEG, MAX_ANGLE_DEG)
-			end
+		end
+
+		if not hasMovedDuringDrag then
 			return
 		end
 
-		if input ~= primaryTouchInput then
-			return
+		targetGuiPos = UDim2.new(
+			startGuiPos.X.Scale,
+			startGuiPos.X.Offset + delta.X,
+			startGuiPos.Y.Scale,
+			startGuiPos.Y.Offset + delta.Y
+		)
+
+		local absX = math.abs(delta.X)
+		local absY = math.abs(delta.Y)
+
+		local pullRatioX = math.clamp(absX / 80, 0, 1)
+		local magYaw = MIN_ANGLE_DEG + (MAX_ANGLE_DEG - MIN_ANGLE_DEG) * pullRatioX
+		if absX < 4 then
+			targetYawDeg = MIN_ANGLE_DEG
+		else
+			local signX = (delta.X >= 0) and 1 or -1
+			targetYawDeg = signX * magYaw
 		end
-	elseif input.UserInputType ~= Enum.UserInputType.MouseMovement then
+
+		if absY < 4 then
+			targetPitchDeg = 0
+		else
+			local pullRatioY = math.clamp(absY / 80, 0, 1)
+			local magPitch = MIN_ANGLE_DEG + (MAX_ANGLE_DEG - MIN_ANGLE_DEG) * pullRatioY
+			local signY = (delta.Y >= 0) and 1 or -1
+			targetPitchDeg = signY * magPitch
+		end
+
+		local diagMagnitude = math.sqrt(delta.X * delta.X + delta.Y * delta.Y)
+		local isDiagonal = (absX >= 8) and (absY >= 8)
+		if isDiagonal then
+			local diagRatio = math.clamp((diagMagnitude - 12) / 90, 0, 1)
+			local magRoll = MIN_ANGLE_DEG + (MAX_ANGLE_DEG - MIN_ANGLE_DEG) * diagRatio
+			local crossSign = (delta.X * delta.Y >= 0) and -1 or 1
+			targetRollDeg = crossSign * magRoll
+		else
+			targetRollDeg = 0
+		end
+	end
+end))
+
+trackConn(UserInputService.InputEnded:Connect(function(input)
+	if isDestroyed or not isDraggingUI or input ~= activeDragInput then
+		return
+	end
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		local wasClick = not hasMovedDuringDrag
+		activeDragInput = nil
+		isDraggingUI = false
+		hasMovedDuringDrag = false
+		targetYawDeg = 0
+		targetPitchDeg = 0
+		targetRollDeg = 0
+
+		if wasClick then
+			toggleDanceState()
+		end
+	end
+end))
+
+trackConn(RunService.RenderStepped:Connect(function(dt)
+	if isDestroyed then
 		return
 	end
 
-	local delta = pos - dragStartPos
-	if delta.Magnitude >= CLICK_THRESHOLD_PX then
-		hasMovedDuringDrag = true
-	end
-
-	if not hasMovedDuringDrag then
-		return
-	end
-
+	local posAlpha = math.clamp(dt * 28, 0, 1)
 	viewport.Position = UDim2.new(
-		startGuiPos.X.Scale,
-		startGuiPos.X.Offset + delta.X,
-		startGuiPos.Y.Scale,
-		startGuiPos.Y.Offset + delta.Y
+		viewport.Position.X.Scale + (targetGuiPos.X.Scale - viewport.Position.X.Scale) * posAlpha,
+		viewport.Position.X.Offset + (targetGuiPos.X.Offset - viewport.Position.X.Offset) * posAlpha,
+		viewport.Position.Y.Scale + (targetGuiPos.Y.Scale - viewport.Position.Y.Scale) * posAlpha,
+		viewport.Position.Y.Offset + (targetGuiPos.Y.Offset - viewport.Position.Y.Offset) * posAlpha
 	)
 
-	local absX = math.abs(delta.X)
-	local absY = math.abs(delta.Y)
-
-	local pullRatioX = math.clamp(absX / 80, 0, 1)
-	local magYaw = MIN_ANGLE_DEG + (MAX_ANGLE_DEG - MIN_ANGLE_DEG) * pullRatioX
-	if absX < 4 then
-		targetYawDeg = MIN_ANGLE_DEG
-	else
-		local signX = (delta.X >= 0) and 1 or -1
-		targetYawDeg = signX * magYaw
-	end
-
-	if absY < 4 then
-		targetPitchDeg = 0
-	else
-		local pullRatioY = math.clamp(absY / 80, 0, 1)
-		local magPitch = MIN_ANGLE_DEG + (MAX_ANGLE_DEG - MIN_ANGLE_DEG) * pullRatioY
-		local signY = (delta.Y >= 0) and 1 or -1
-		targetPitchDeg = signY * magPitch
-	end
-
-	local diagMagnitude = math.sqrt(delta.X * delta.X + delta.Y * delta.Y)
-	local isDiagonal = (absX >= 8) and (absY >= 8)
-	if isDiagonal then
-		local diagRatio = math.clamp((diagMagnitude - 12) / 90, 0, 1)
-		local magRoll = MIN_ANGLE_DEG + (MAX_ANGLE_DEG - MIN_ANGLE_DEG) * diagRatio
-		local crossSign = (delta.X * delta.Y >= 0) and -1 or 1
-		targetRollDeg = crossSign * magRoll
-	else
-		targetRollDeg = 0
-	end
-end)
-
-UserInputService.InputEnded:Connect(function(input)
-	if input.UserInputType == Enum.UserInputType.Touch then
-		if activeTouches[input] then
-			activeTouches[input] = nil
-		end
-
-		if input == primaryTouchInput then
-			primaryTouchInput = nil
-			local remaining = countActiveTouches()
-			if remaining > 0 then
-				pickPrimaryTouch()
-				syncMultiTouchState()
-				return
-			end
-		else
-			syncMultiTouchState()
-			return
-		end
-
-		if isDraggingUI then
-			local wasClick = not hasMovedDuringDrag
-			isDraggingUI = false
-			hasMovedDuringDrag = false
-			targetYawDeg = 0
-			targetPitchDeg = 0
-			targetRollDeg = 0
-
-			if wasClick then
-				toggleDanceState()
-			end
-		end
-	elseif input.UserInputType == Enum.UserInputType.MouseButton1 then
-		if isDraggingUI then
-			local wasClick = not hasMovedDuringDrag
-			isDraggingUI = false
-			hasMovedDuringDrag = false
-			targetYawDeg = 0
-			targetPitchDeg = 0
-			targetRollDeg = 0
-
-			if wasClick then
-				toggleDanceState()
-			end
-		end
-	end
-end)
-
-RunService.RenderStepped:Connect(function(dt)
-	enforceTopLayer()
-	local lerpSpeed = isDraggingUI and 14 or 10
-	local alpha = math.clamp(dt * lerpSpeed, 0, 1)
-	currentYawDeg = currentYawDeg + (targetYawDeg - currentYawDeg) * alpha
-	currentPitchDeg = currentPitchDeg + (targetPitchDeg - currentPitchDeg) * alpha
-	currentRollDeg = currentRollDeg + (targetRollDeg - currentRollDeg) * alpha
+	local lerpSpeed = isDraggingUI and 15 or 11
+	local angleAlpha = math.clamp(dt * lerpSpeed, 0, 1)
+	currentYawDeg = currentYawDeg + (targetYawDeg - currentYawDeg) * angleAlpha
+	currentPitchDeg = currentPitchDeg + (targetPitchDeg - currentPitchDeg) * angleAlpha
+	currentRollDeg = currentRollDeg + (targetRollDeg - currentRollDeg) * angleAlpha
 	updateCamera()
-end)
+end))
 
-player.CharacterAdded:Connect(function(newChar)
+trackConn(player.CharacterAdded:Connect(function(newChar)
+	if isDestroyed then
+		return
+	end
 	newChar:WaitForChild("HumanoidRootPart")
 	task.wait(0.3)
-	buildCharacterModel(targetUserId, targetDisplayName or "FloatingSkin3D", preferredRigType)
-end)
+	if not isDestroyed then
+		buildCharacterModel(targetUserId, targetDisplayName or "FloatingSkin3D", preferredRigType)
+	end
+end))
+
+local function cleanupOverlay()
+	if isDestroyed then
+		return
+	end
+	isDestroyed = true
+	activeDragInput = nil
+	isDraggingUI = false
+	stopDanceAnimation()
+
+	for _, conn in ipairs(connections) do
+		pcall(function()
+			conn:Disconnect()
+		end)
+	end
+	table.clear(connections)
+
+	if clonedModel then
+		pcall(function()
+			clonedModel:Destroy()
+		end)
+		clonedModel = nil
+		clonedHumanoid = nil
+	end
+
+	pcall(function()
+		screenGui:Destroy()
+	end)
+
+	shared[STATE_KEY] = false
+	shared[STATE_KEY .. "_Cleanup"] = nil
+end
+
+shared[STATE_KEY .. "_Cleanup"] = cleanupOverlay
 
 buildCharacterModel(nil, "FloatingSkin3D", preferredRigType)
