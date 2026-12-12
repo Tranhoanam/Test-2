@@ -118,6 +118,7 @@ local rng = Random.new()
 local lastEmoteId = nil
 local descriptionCache = {}
 local cameraDirty = true
+local buildToken = 0
 
 local targetUserId = nil
 local targetDisplayName = nil
@@ -198,7 +199,7 @@ local function getRigType(rigModel, humanoid)
 	if humanoid and humanoid.RigType == Enum.HumanoidRigType.R6 then
 		return Enum.HumanoidRigType.R6
 	end
-	if rigModel:FindFirstChild("Torso") and not rigModel:FindFirstChild("UpperTorso") then
+	if rigModel and rigModel:FindFirstChild("Torso") and not rigModel:FindFirstChild("UpperTorso") then
 		return Enum.HumanoidRigType.R6
 	end
 	return Enum.HumanoidRigType.R15
@@ -384,56 +385,100 @@ local function getCachedDescription(activeUserId)
 	return false, nil
 end
 
+local function createRigFromUserIdAndRigType(activeUserId, targetRigType, targetPlayer)
+	local chosenRig = targetRigType or Enum.HumanoidRigType.R15
+
+	-- Thử tạo trực tiếp bằng CreateHumanoidModelFromUserId nếu có
+	if typeof(Players.CreateHumanoidModelFromUserId) == "function" then
+		local directOk, directRig = pcall(function()
+			return Players:CreateHumanoidModelFromUserId(activeUserId, chosenRig)
+		end)
+		if directOk and directRig then
+			return directRig
+		end
+	end
+
+	-- Thử dùng HumanoidDescription (có cache)
+	local descOk, desc = getCachedDescription(activeUserId)
+	if descOk and desc then
+		local rigOk, createdRig = pcall(function()
+			return Players:CreateHumanoidModelFromDescription(desc, chosenRig)
+		end)
+		if rigOk and createdRig then
+			return createdRig
+		end
+	end
+
+	-- Dự phòng clone Character hiện có nếu cùng kiểu rig hoặc không ép rig
+	if targetPlayer and targetPlayer.Character then
+		local srcHum = targetPlayer.Character:FindFirstChildOfClass("Humanoid")
+		local srcRig = getRigType(targetPlayer.Character, srcHum)
+		if not targetRigType or targetRigType == srcRig then
+			targetPlayer.Character.Archivable = true
+			local okClone, cloned = pcall(function()
+				return targetPlayer.Character:Clone()
+			end)
+			targetPlayer.Character.Archivable = false
+			if okClone and cloned then
+				return cloned
+			end
+		end
+	end
+
+	return nil
+end
+
 local function buildCharacterModel(userId, fallbackName, forcedRigType)
+	buildToken += 1
+	local myToken = buildToken
+
+	local rigToUse = nil
+	local animSourceChar = player.Character
+	local activeUserId = userId or player.UserId
+	local targetPlayer = userId and Players:GetPlayerByUserId(userId) or player
+
+	if targetPlayer and targetPlayer.Character then
+		animSourceChar = targetPlayer.Character
+	end
+
+	if not userId and not forcedRigType and player.Character then
+		local sourceChar = player.Character
+		local rootPart = sourceChar:FindFirstChild("HumanoidRootPart")
+			or sourceChar:FindFirstChild("Torso")
+			or sourceChar:FindFirstChild("UpperTorso")
+		if rootPart then
+			sourceChar.Archivable = true
+			local okClone, cloned = pcall(function()
+				return sourceChar:Clone()
+			end)
+			sourceChar.Archivable = false
+			if okClone and cloned then
+				rigToUse = cloned
+			end
+		end
+	end
+
+	if not rigToUse then
+		rigToUse = createRigFromUserIdAndRigType(activeUserId, forcedRigType, targetPlayer)
+	end
+
+	if myToken ~= buildToken then
+		if rigToUse then
+			rigToUse:Destroy()
+		end
+		return
+	end
+
+	if not rigToUse then
+		return
+	end
+
 	if clonedModel then
 		clonedModel:Destroy()
 		clonedModel = nil
 		clonedHumanoid = nil
 	end
 	currentTrack = nil
-
-	local rigToUse = nil
-	local animSourceChar = player.Character
-	local activeUserId = userId or player.UserId
-
-	local descOk, desc = getCachedDescription(activeUserId)
-
-	local targetPlayer = userId and Players:GetPlayerByUserId(userId) or player
-	if targetPlayer and targetPlayer.Character then
-		animSourceChar = targetPlayer.Character
-	end
-
-	if forcedRigType and descOk and desc then
-		local rigOk, createdRig = pcall(function()
-			return Players:CreateHumanoidModelFromDescription(desc, forcedRigType)
-		end)
-		if rigOk and createdRig then
-			rigToUse = createdRig
-		end
-	end
-
-	if not rigToUse and targetPlayer and targetPlayer.Character then
-		local srcHum = targetPlayer.Character:FindFirstChildOfClass("Humanoid")
-		local srcRig = getRigType(targetPlayer.Character, srcHum)
-		if not forcedRigType or forcedRigType == srcRig then
-			targetPlayer.Character.Archivable = true
-			rigToUse = targetPlayer.Character:Clone()
-			targetPlayer.Character.Archivable = false
-		end
-	end
-
-	if not rigToUse and descOk and desc then
-		local rigOk, createdRig = pcall(function()
-			return Players:CreateHumanoidModelFromDescription(desc, forcedRigType or Enum.HumanoidRigType.R15)
-		end)
-		if rigOk and createdRig then
-			rigToUse = createdRig
-		end
-	end
-
-	if not rigToUse then
-		return
-	end
 
 	rigToUse.Name = fallbackName or "FloatingSkin3D"
 	sanitizeRigClone(rigToUse)
@@ -450,9 +495,12 @@ local function buildCharacterModel(userId, fallbackName, forcedRigType)
 
 	local fovRad = math.rad(vpCamera.FieldOfView)
 	local halfTan = math.tan(fovRad * 0.5)
-	local requiredDistY = (extSize.Y * 0.78) / halfTan
-	local requiredDistX = (extSize.X * 0.78) / (halfTan * (270 / 320))
-	cameraDistance = math.clamp(math.max(requiredDistY, requiredDistX, extSize.Z * 1.6) + 2.8, 9.5, 28)
+	local safeX = math.max(extSize.X, 1)
+	local safeY = math.max(extSize.Y, 2)
+	local safeZ = math.max(extSize.Z, 1)
+	local requiredDistY = (safeY * 0.78) / halfTan
+	local requiredDistX = (safeX * 0.78) / (halfTan * (270 / 320))
+	cameraDistance = math.clamp(math.max(requiredDistY, requiredDistX, safeZ * 1.6) + 2.8, 9.5, 28)
 
 	cameraDirty = true
 	updateCamera()
@@ -497,12 +545,27 @@ local function parseRigToken(token)
 	return nil
 end
 
+local lastProcessedCmd = ""
+local lastProcessedClock = 0
+
 local function handleChatCommand(messageText)
 	if typeof(messageText) ~= "string" then
 		return
 	end
 
 	local trimmedMsg = string.match(messageText, "^%s*(.-)%s*$") or ""
+	if trimmedMsg == "" then
+		return
+	end
+
+	-- Chống xử lý trùng khi cả TextChatService và Chatted cùng bắn trong thời gian rất ngắn
+	local now = os.clock()
+	if trimmedMsg == lastProcessedCmd and (now - lastProcessedClock) < 0.15 then
+		return
+	end
+	lastProcessedCmd = trimmedMsg
+	lastProcessedClock = now
+
 	local lowerMsg = string.lower(trimmedMsg)
 
 	local standaloneRig = string.match(lowerMsg, "^/e%s+(r6)%s*$")
@@ -523,7 +586,8 @@ local function handleChatCommand(messageText)
 		return
 	end
 
-	local restArg = string.match(trimmedMsg, "^/e%s+player%s+(.+)$")
+	-- Giữ nguyên chữ hoa/thường của username trong restArg, chỉ khớp suffix rig không phân biệt hoa/thường
+	local restArg = string.match(trimmedMsg, "^/[eE]%s+[pP][lL][aA][yY][eE][rR]%s+(.+)$")
 	if not restArg then
 		return
 	end
@@ -531,9 +595,9 @@ local function handleChatCommand(messageText)
 	local usernamePart = restArg
 	local rigPart = nil
 
-	local maybeUser, maybeRig = string.match(restArg, "^(.-)%s+(r6)%s*$")
+	local maybeUser, maybeRig = string.match(restArg, "^(.-)%s+([rR]6)%s*$")
 		or string.match(restArg, "^(.-)%s+(6)%s*$")
-		or string.match(restArg, "^(.-)%s+(r15)%s*$")
+		or string.match(restArg, "^(.-)%s+([rR]15)%s*$")
 		or string.match(restArg, "^(.-)%s+(15)%s*$")
 
 	if maybeUser and maybeRig then
@@ -551,8 +615,9 @@ local function handleChatCommand(messageText)
 	if lowerUser == "me" or lowerUser == "self" or lowerUser == "reset" then
 		targetUserId = nil
 		targetDisplayName = nil
+		preferredRigType = nil
 		task.spawn(function()
-			buildCharacterModel(nil, "FloatingSkin3D", preferredRigType)
+			buildCharacterModel(nil, "FloatingSkin3D", nil)
 		end)
 		return
 	end
@@ -567,17 +632,25 @@ local function handleChatCommand(messageText)
 	end)
 end
 
-if TextChatService.ChatVersion == Enum.ChatVersion.TextChatService then
+pcall(function()
 	TextChatService.SendingMessage:Connect(function(textChatMessage)
 		if textChatMessage and textChatMessage.Text then
 			handleChatCommand(textChatMessage.Text)
 		end
 	end)
-else
-	local okLegacy, legacyEvents = pcall(function()
-		return game:GetService("ReplicatedStorage"):WaitForChild("DefaultChatSystemChatEvents", 3)
+end)
+
+pcall(function()
+	TextChatService.MessageReceived:Connect(function(textChatMessage)
+		if textChatMessage and textChatMessage.TextSource and textChatMessage.TextSource.UserId == player.UserId then
+			handleChatCommand(textChatMessage.Text)
+		end
 	end)
-	if okLegacy and legacyEvents then
+end)
+
+pcall(function()
+	local legacyEvents = game:GetService("ReplicatedStorage"):FindFirstChild("DefaultChatSystemChatEvents")
+	if legacyEvents then
 		local sayMsg = legacyEvents:FindFirstChild("SayMessageRequest")
 		if sayMsg and sayMsg:IsA("RemoteEvent") then
 			sayMsg.OnClientEvent:Connect(function(plr, msg)
@@ -587,7 +660,7 @@ else
 			end)
 		end
 	end
-end
+end)
 
 player.Chatted:Connect(function(msg)
 	handleChatCommand(msg)
